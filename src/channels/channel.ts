@@ -9,11 +9,20 @@ export interface InboundMessage {
   from: string; // E.164 or iMessage handle
   body: string;
   receivedAt: Date;
+  /** Group chats are ignored: the bot only talks 1:1. */
+  isGroup?: boolean;
+  /** Photo, voice memo, tapback... `body` may be empty. */
+  nonText?: boolean;
 }
 
 export interface Channel {
   readonly kind: "console" | "imessage" | "sms";
-  send(to: string, body: string): Promise<{ providerId: string }>;
+  /**
+   * Resolves when the message is handed to the provider, NOT when it is delivered.
+   * Local iMessage returns no id (osascript exits; that is all we know). Idempotency comes
+   * from messages.dedupe_key, written before calling send().
+   */
+  send(to: string, body: string): Promise<{ providerId?: string }>;
   /** Yields inbound messages until the process stops. */
   inbound(): AsyncIterable<InboundMessage>;
 }

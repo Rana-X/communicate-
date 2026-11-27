@@ -5,14 +5,14 @@
   "description": "Boardy-style bilingual texting agent that tracks alumni job retention for Farming Hope, synced to Airtable.",
   "type": "module",
   "engines": {
-    "node": ">=22.5"
+    "node": ">=22.13"
   },
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
     "seed": "tsx scripts/seed.ts",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run --passWithNoTests"
   },
   "license": "MIT",
   "dependencies": {
