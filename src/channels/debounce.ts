@@ -6,13 +6,19 @@
  *   nonText    true only if every part was non-text
  *   receivedAt the last part's
  * A sender's group texts and DMs are kept apart, so a DM is never dropped along with a group.
+ * A sender who keeps texting is still flushed `maxHoldMs` (default 2 min) after their first held bubble.
  * When the source ends, anything still held is flushed at once.
  * Use with INBOUND_DEBOUNCE_SECONDS * 1000 (src/fsm/states.ts).
  */
 import type { InboundMessage } from "./channel.js";
 
+/** Never hold a sender longer than this from their first held bubble, even if they keep texting (a STOP must not wait). */
+export const DEFAULT_MAX_HOLD_MS = 120_000;
+
 interface Pending {
   parts: InboundMessage[];
+  /** Date.now() when the first held part arrived. */
+  firstAt: number;
   timer: ReturnType<typeof setTimeout>;
 }
 
@@ -30,7 +36,11 @@ function merge(parts: readonly InboundMessage[]): InboundMessage {
   };
 }
 
-export function debounceInbound(source: AsyncIterable<InboundMessage>, quietMs: number): AsyncIterable<InboundMessage> {
+export function debounceInbound(
+  source: AsyncIterable<InboundMessage>,
+  quietMs: number,
+  maxHoldMs: number = DEFAULT_MAX_HOLD_MS,
+): AsyncIterable<InboundMessage> {
   return {
     async *[Symbol.asyncIterator]() {
       const pending = new Map<string, Pending>();
@@ -65,7 +75,9 @@ export function debounceInbound(source: AsyncIterable<InboundMessage>, quietMs: 
             const p = pending.get(key);
             if (p) clearTimeout(p.timer);
             const parts = p ? [...p.parts, m] : [m];
-            pending.set(key, { parts, timer: setTimeout(() => flush(key), quietMs) });
+            const firstAt = p ? p.firstAt : Date.now();
+            const wait = Math.max(0, Math.min(quietMs, firstAt + maxHoldMs - Date.now()));
+            pending.set(key, { parts, firstAt, timer: setTimeout(() => flush(key), wait) });
           }
         } catch (err) {
           sourceError = err;
