@@ -20,7 +20,7 @@ const UNIT = String.raw`(?:\s*(?:apt|unit|ste|suite|depto|dpto|#)\.?\s*#?\s*[\p{
  * Not when the number is a wage ("$24 on Mission St") or an hours count ("40 hrs on Valencia St").
  */
 const ADDRESS_RE = new RegExp(
-  String.raw`(?<![$\d.,])\b\d{1,5}(?!\s*(?:hrs?|hours?|horas?|h|dollars?|dolares|bucks|an?\s+hour|per)\b)\s+(?:[\p{L}\p{N}'.-]+\s+){0,3}(?:${SUFFIX})\b` +
+  String.raw`(?<![$\d.,])\b\d{1,5}(?!\s*(?:hrs?|hours?|horas?|dollars?|dolares|bucks|an?\s+hour|per)\b)\s+(?:[\p{L}\p{N}'.-]+\s+){0,3}(?:${SUFFIX})\b` +
     UNIT,
   "giu",
 );
@@ -38,6 +38,8 @@ export function redact(text: string): string {
       return `[url]${trailing}`;
     })
     .replace(PHONE_RE, (run) => ((run.match(/\d/g)?.length ?? 0) >= 10 ? "[phone]" : run))
-    .replace(ADDRESS_ES_RE, "[address]")
-    .replace(ADDRESS_RE, "[address]");
+    // English number-first BEFORE Spanish number-last: otherwise "123 Mission Ave apt 4" loses
+    // only "Ave apt 4" to the Spanish pattern and leaks the house number and street.
+    .replace(ADDRESS_RE, "[address]")
+    .replace(ADDRESS_ES_RE, "[address]");
 }

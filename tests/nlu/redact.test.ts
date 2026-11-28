@@ -32,6 +32,18 @@ it.each([
   ["Avenida Central 45", "[address]"],
 ])("redacts address form: %s", (input, out) => expect(redact(input)).toBe(out));
 
+// Round 2: English number-first runs before Spanish number-last, so "Ave apt 4" can't be cut in half.
+it.each([
+  ["I live at 123 Mission Ave apt 4", "I live at [address]"],
+  ["55 Ocean Ave #5", "[address]"],
+  ["2100 Geary Blvd unit 3", "[address]"],
+  ["I live at 123 Mission Ave and make 24", "I live at [address] and make 24"],
+  ["vivo en la calle Mission 2100", "vivo en la [address]"],
+  ["Calle 24 #315", "[address]"],
+  ["123 Main St. I make $24", "[address]. I make $24"],
+  ["1200 H St", "[address]"],
+])("English and Spanish address order: %s", (input, out) => expect(redact(input)).toBe(out));
+
 it.each([
   "I work 40 hours",
   "40 hours a week, 5 days",
