@@ -17,7 +17,7 @@ const rows = db
        FROM people p
        LEFT JOIN cohorts co ON co.id = p.cohort_id
        LEFT JOIN checkins c ON c.id = (
-         SELECT id FROM checkins WHERE person_id = p.id ORDER BY due_on DESC LIMIT 1)
+         SELECT id FROM checkins WHERE person_id = p.id AND status <> 'skipped' ORDER BY due_on DESC LIMIT 1)
       ORDER BY p.id ${all ? "" : "LIMIT 12"}`,
   )
   .all() as Record<string, string | number | null>[];
