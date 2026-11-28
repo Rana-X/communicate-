@@ -1,5 +1,29 @@
 /**
- * Spanish message templates. Review with Farming Hope staff.
- * TODO: implement. See docs/design.md.
+ * Spanish message templates (informal "tú"). Every outbound text comes from a template.
+ * Flagged for native-speaker review with Farming Hope staff (spec E3).
  */
-export {};
+import type { TemplateId } from "./index.js";
+
+export const es: Record<TemplateId, string> = {
+  consent_ask: "Hola {name}, soy {staff} de {org}. ¿Podemos mandarte unos mensajes cortos sobre tu trabajo (más o menos a 1, 3, 6 y 12 meses)? El equipo lee las respuestas; los donantes solo ven totales. Es opcional. Responde SÍ o NO. Responde ALTO cuando quieras. Pueden aplicar tarifas de mensajes y datos.",
+  consent_nudge: "Hola {name}, soy {staff} otra vez. ¿Está bien mandarte unos mensajes sobre tu trabajo? Responde SÍ o NO.",
+  consent_yes: "¡Gracias {name}! Te escribiremos de vez en cuando. Responde ALTO cuando quieras.",
+  checkin_ask: "Hola {name}, soy {staff}. ¡Ya pasaron {months} desde tu graduación! ¿Sigues trabajando en {employer}? Responde SÍ o NO.",
+  checkin_ask_open: "Hola {name}, soy {staff}. ¡Ya pasaron {months} desde tu graduación! ¿Estás trabajando ahora? Responde SÍ o NO.",
+  ask_job: "¡Qué bien! ¿Dónde trabajas y cuál es tu puesto?",
+  nudge1: "Hola {name}, solo para saber: ¿sigues trabajando en {employer}? Con SÍ o NO basta.",
+  nudge2: "Último intento de {staff}: ¿sigues en {employer}? Responde 1 sí / 2 no.",
+  ask_wage: "¡Qué bien! ¿Más o menos cuánto ganas por hora y cuántas horas a la semana? (Por ejemplo: 22, 30 horas)",
+  ask_how: "Gracias. ¿Cómo te va allí? ¿Te podemos ayudar en algo?",
+  offer_menu: "¡Gracias {name}! ¿Quieres algo a cambio? Responde 1 para el pago promedio de otros egresados en trabajos parecidos, 2 para ofertas de trabajo, 3 para conocer a otro egresado.",
+  lost_job_ack: "Lo siento mucho, {name}. Ya le avisé al equipo y alguien te va a contactar pronto. Mientras tanto: responde 1 para el pago promedio, 2 para ofertas de trabajo, 3 para conocer a otro egresado.",
+  offer_pay_soon: "Todavía no tenemos suficientes respuestas para dar un promedio justo. Te avisamos cuando lo tengamos.",
+  offer_leads_soon: "Listo. El equipo te va a mandar ofertas de trabajo de empleadores aliados.",
+  intro_requested: "¡Qué bien! El equipo va a buscar a alguien compatible. Puede tardar una semana. Si no hay nadie por ahora, te avisamos.",
+  thanks_review: "¡Gracias, {name}! Alguien del equipo lo va a leer y te contacta si hace falta.",
+  stop_confirm: "Ya no te mandaremos más mensajes. Responde START si cambias de opinión.",
+  start_confirm: "Bienvenido/a de nuevo, {name}. Responde ALTO cuando quieras.",
+  help_info: "Soy {staff} de {org} y te escribo sobre tu trabajo. Llama o escribe al {staffPhone}. Responde ALTO para no recibir más mensajes.",
+  non_text: "¡Gracias! ¿Puedes escribir tu respuesta, o llamarnos al {staffPhone}?",
+  crisis: "{name}, si estás en peligro llama al 911. Llama o escribe al 988 a cualquier hora para hablar con alguien. Este número no se revisa las 24 horas, pero ya le avisé al equipo y alguien te va a contactar: {staffPhone}.",
+};

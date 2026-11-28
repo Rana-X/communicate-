@@ -8,7 +8,13 @@ import { z } from "zod";
 export const ReplyExtraction = z.object({
   employed: z.enum(["yes", "no", "unclear"]),
   employer: z.string().nullable(),
+  // same_employer is decided by CODE, not the model.
+  job_title: z.string().nullable(),
   wage_per_hour: z.number().positive().max(200).nullable(),
+  hours_per_week: z.number().positive().max(100).nullable(),
+  pay_basis: z.enum(["hour", "day", "week", "month", "year", "gig", "unknown"]).nullable(),
+  /** Amount as stated, in dollars, per pay_basis (e.g. 900 for "$900 a week"). Never converted to hourly. */
+  pay_amount: z.number().positive().nullable().default(null),
   language: z.enum(["en", "es"]),
   needs_help: z.boolean(),
   intent: z.enum([
