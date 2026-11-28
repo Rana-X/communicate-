@@ -149,7 +149,7 @@ describe("transition: check-in happy path", () => {
     expect(r.effects).toEqual([
       {
         type: "SAVE_ANSWER",
-        patch: { employed: "yes", confidence: 0.9, employerText: "la cocina cafe", jobTitle: "line cook", payBasis: "hour", sameEmployer: 1 },
+        patch: { employed: "yes", confidence: 0.9, employerText: "la cocina cafe", jobTitle: "line cook", sameEmployer: 1 },
       },
       { type: "CHECKIN_STATUS", status: "answered" },
       { type: "SEND", template: "ask_wage", key: "ask_wage.0", purpose: "reply" },
@@ -170,14 +170,40 @@ describe("transition: check-in happy path", () => {
       reply({ employed: "yes", wage_per_hour: 24, hours_per_week: 32, pay_basis: "hour", confidence: 0.9 }),
     );
     expect(r.state).toBe("ASK_HOW");
-    expect(saves(r.effects)[0]!.patch).toMatchObject({ wageCents: 2400, hoursPerWeek: 32, sameEmployer: 1 });
+    expect(saves(r.effects)[0]!.patch).toMatchObject({ wageCents: 2400, payBasis: "hour", hoursPerWeek: 32, sameEmployer: 1 });
     expect(sends(r.effects)[0]!.template).toBe("ask_how");
   });
 
-  it("REPLY yes with an out-of-band wage does not save it and asks wage again", () => {
+  it("REPLY yes with an hourly number and no stated basis counts as hourly (one pay rule)", () => {
+    const r = transition(base("checkin", "ASK_EMPLOYED", known), reply({ employed: "yes", wage_per_hour: 24 }));
+    expect(r.state).toBe("ASK_HOW");
+    expect(saves(r.effects)[0]!.patch).toMatchObject({ wageCents: 2400, payBasis: "hour" });
+  });
+
+  it("REPLY yes with an out-of-band wage: not saved, row flagged, review, skips ASK_WAGE", () => {
     const r = transition(base("checkin", "ASK_EMPLOYED", known), reply({ employed: "yes", wage_per_hour: 12, pay_basis: "hour" }));
-    expect(r.state).toBe("ASK_WAGE");
-    expect(saves(r.effects)[0]!.patch).not.toHaveProperty("wageCents");
+    expect(r.state).toBe("ASK_HOW");
+    const patch = saves(r.effects)[0]!.patch;
+    expect(patch).not.toHaveProperty("wageCents");
+    expect(patch).toMatchObject({ needsReview: true, reviewReason: "wage_out_of_band" });
+    expect(tasks(r.effects)).toEqual([{ type: "TASK", task: "review", priority: "normal", note: "wage outside 16-75" }]);
+  });
+
+  it("'$900 a week' in ASK_EMPLOYED keeps amount + basis, reviews, skips ASK_WAGE", () => {
+    const r = transition(base("checkin", "ASK_EMPLOYED", known), reply({ employed: "yes", pay_basis: "week", pay_amount: 900 }));
+    expect(r.state).toBe("ASK_HOW");
+    const patch = saves(r.effects)[0]!.patch;
+    expect(patch).toMatchObject({ employed: "yes", payBasis: "week", payAmountCents: 90000, needsReview: true, reviewReason: "pay_not_hourly" });
+    expect(patch).not.toHaveProperty("wageCents");
+    expect(r.effects.map((e) => e.type)).toEqual(["SAVE_ANSWER", "CHECKIN_STATUS", "TASK", "SEND"]);
+    expect(tasks(r.effects)[0]).toMatchObject({ task: "review", note: "pay not hourly" });
+    expect(sends(r.effects)[0]!.template).toBe("ask_how");
+  });
+
+  it("a clean answer never sets needsReview", () => {
+    const r = transition(base("checkin", "ASK_EMPLOYED", known), reply({ employed: "yes", wage_per_hour: 24, pay_basis: "hour" }));
+    expect(saves(r.effects)[0]!.patch).not.toHaveProperty("needsReview");
+    expect(saves(r.effects)[0]!.patch).not.toHaveProperty("reviewReason");
   });
 
   it("REPLY yes with no employer known or named -> ASK_JOB, no sameEmployer", () => {
@@ -233,8 +259,45 @@ describe("transition: check-in happy path", () => {
       reply({ employer: "Mission Deli", job_title: "prep cook", wage_per_hour: 22, hours_per_week: 30, pay_basis: "hour" }),
     );
     expect(r.state).toBe("ASK_HOW");
-    expect(saves(r.effects)[0]!.patch).toEqual({ employerText: "Mission Deli", jobTitle: "prep cook", wageCents: 2200, hoursPerWeek: 30 });
+    expect(saves(r.effects)[0]!.patch).toEqual({
+      employerText: "Mission Deli",
+      jobTitle: "prep cook",
+      wageCents: 2200,
+      payBasis: "hour",
+      hoursPerWeek: 30,
+    });
     expect(sends(r.effects)[0]!.template).toBe("ask_how");
+  });
+
+  it("'$900 a week' in ASK_JOB keeps amount + basis, reviews, skips ASK_WAGE", () => {
+    const r = transition(base("checkin", "ASK_JOB", unknown), reply({ employer: "Mission Deli", job_title: "prep cook", pay_basis: "week", pay_amount: 900 }));
+    expect(r.state).toBe("ASK_HOW");
+    expect(saves(r.effects)[0]!.patch).toEqual({
+      employerText: "Mission Deli",
+      jobTitle: "prep cook",
+      payBasis: "week",
+      payAmountCents: 90000,
+      needsReview: true,
+      reviewReason: "pay_not_hourly",
+    });
+    expect(tasks(r.effects)).toEqual([{ type: "TASK", task: "review", priority: "normal", note: "pay not hourly" }]);
+  });
+
+  it("ASK_JOB low-confidence REPLY: nothing saved but the flag, review, ask wage", () => {
+    const r = transition(base("checkin", "ASK_JOB", unknown), reply({ employer: "Mission Deli", wage_per_hour: 24, pay_basis: "hour", confidence: 0.4 }));
+    expect(r.state).toBe("ASK_WAGE");
+    expect(r.effects).toEqual([
+      { type: "SAVE_ANSWER", patch: { needsReview: true, reviewReason: "low_confidence" } },
+      { type: "TASK", task: "review", priority: "normal", note: "low confidence (g3m)" },
+      { type: "SEND", template: "ask_wage", key: "ask_wage.0", purpose: "reply" },
+    ]);
+  });
+
+  it("ASK_JOB REPLY with neither employer nor title: flagged unparsed + job unclear task", () => {
+    const r = transition(base("checkin", "ASK_JOB", unknown), reply({}));
+    expect(r.state).toBe("ASK_WAGE");
+    expect(saves(r.effects)[0]!.patch).toMatchObject({ needsReview: true, reviewReason: "unparsed" });
+    expect(tasks(r.effects)).toEqual([{ type: "TASK", task: "review", priority: "normal", note: "job unclear (g3m)" }]);
   });
 
   it("ASK_JOB FREE_TEXT or UNPARSED -> review task, ask wage", () => {
@@ -242,6 +305,7 @@ describe("transition: check-in happy path", () => {
       const r = transition(base("checkin", "ASK_JOB", unknown), ev);
       expect(r.state).toBe("ASK_WAGE");
       expect(r.effects).toEqual([
+        { type: "SAVE_ANSWER", patch: { needsReview: true, reviewReason: "unparsed" } },
         { type: "TASK", task: "review", priority: "normal", note: "job unclear (g3m)" },
         { type: "SEND", template: "ask_wage", key: "ask_wage.0", purpose: "reply" },
       ]);
@@ -252,7 +316,7 @@ describe("transition: check-in happy path", () => {
     const r = transition(base("checkin", "ASK_WAGE", known), { type: "WAGE", cents: 2400 });
     expect(r.state).toBe("ASK_HOW");
     expect(r.effects).toEqual([
-      { type: "SAVE_ANSWER", patch: { wageCents: 2400 } },
+      { type: "SAVE_ANSWER", patch: { wageCents: 2400, payBasis: "hour" } },
       { type: "SEND", template: "ask_how", key: "ask_how.0", purpose: "reply" },
     ]);
   });
@@ -260,31 +324,42 @@ describe("transition: check-in happy path", () => {
   it("wage 12/h is never auto-accepted", () => {
     const r = transition(base("checkin", "ASK_WAGE", known), { type: "WAGE", cents: 1200 });
     expect(r.state).toBe("ASK_HOW");
-    expect(saves(r.effects)).toEqual([]);
     expect(r.effects).toEqual([
+      { type: "SAVE_ANSWER", patch: { needsReview: true, reviewReason: "wage_out_of_band" } },
       { type: "TASK", task: "review", priority: "normal", note: "wage outside 16-75" },
       { type: "SEND", template: "ask_how", key: "ask_how.0", purpose: "reply" },
     ]);
   });
 
   it("band edges: $16 and $75 accepted, $75.01 not", () => {
-    expect(saves(transition(base("checkin", "ASK_WAGE", known), { type: "WAGE", cents: 1600 }).effects)).toHaveLength(1);
-    expect(saves(transition(base("checkin", "ASK_WAGE", known), { type: "WAGE", cents: 7500 }).effects)).toHaveLength(1);
-    expect(saves(transition(base("checkin", "ASK_WAGE", known), { type: "WAGE", cents: 7501 }).effects)).toHaveLength(0);
+    const wageOf = (cents: number) => saves(transition(base("checkin", "ASK_WAGE", known), { type: "WAGE", cents }).effects)[0]!.patch.wageCents;
+    expect(wageOf(1600)).toBe(1600);
+    expect(wageOf(7500)).toBe(7500);
+    expect(wageOf(7501)).toBeUndefined();
   });
 
   it("ASK_WAGE REPLY in band saves wage and hours", () => {
     const r = transition(base("checkin", "ASK_WAGE", known), reply({ wage_per_hour: 22.5, hours_per_week: 30, pay_basis: "hour" }));
     expect(r.state).toBe("ASK_HOW");
-    expect(saves(r.effects)[0]!.patch).toEqual({ wageCents: 2250, hoursPerWeek: 30 });
+    expect(saves(r.effects)[0]!.patch).toEqual({ wageCents: 2250, payBasis: "hour", hoursPerWeek: 30 });
     expect(tasks(r.effects)).toEqual([]);
   });
 
   it("ASK_WAGE REPLY out of band: review task, hours still saved, wage not", () => {
     const r = transition(base("checkin", "ASK_WAGE", known), reply({ wage_per_hour: 190, hours_per_week: 40, pay_basis: "hour" }));
     expect(r.state).toBe("ASK_HOW");
-    expect(saves(r.effects).map((s) => s.patch)).toEqual([{ hoursPerWeek: 40 }]);
+    expect(saves(r.effects).map((s) => s.patch)).toEqual([{ hoursPerWeek: 40, needsReview: true, reviewReason: "wage_out_of_band" }]);
     expect(tasks(r.effects)).toEqual([{ type: "TASK", task: "review", priority: "normal", note: "wage outside 16-75" }]);
+  });
+
+  it("ASK_WAGE low-confidence REPLY: wage never saved, flagged, review, ask how", () => {
+    const r = transition(base("checkin", "ASK_WAGE", known), reply({ wage_per_hour: 40, hours_per_week: 30, pay_basis: "hour", confidence: 0.3 }));
+    expect(r.state).toBe("ASK_HOW");
+    expect(r.effects).toEqual([
+      { type: "SAVE_ANSWER", patch: { needsReview: true, reviewReason: "low_confidence" } },
+      { type: "TASK", task: "review", priority: "normal", note: "low confidence (g3m)" },
+      { type: "SEND", template: "ask_how", key: "ask_how.0", purpose: "reply" },
+    ]);
   });
 
   it("ASK_WAGE REPLY with hours only saves hours", () => {
@@ -298,7 +373,7 @@ describe("transition: check-in happy path", () => {
     const r = transition(base("checkin", "ASK_WAGE", known), reply({ wage_per_hour: null, pay_basis: "week", pay_amount: 900 }));
     expect(r.state).toBe("ASK_HOW");
     const patch = saves(r.effects)[0]!.patch;
-    expect(patch).toEqual({ payBasis: "week", payAmountCents: 90000 });
+    expect(patch).toEqual({ payBasis: "week", payAmountCents: 90000, needsReview: true, reviewReason: "pay_not_hourly" });
     expect(patch).not.toHaveProperty("wageCents");
     expect(tasks(r.effects)).toEqual([{ type: "TASK", task: "review", priority: "normal", note: "pay not hourly" }]);
     expect(sends(r.effects)[0]!.template).toBe("ask_how");
@@ -358,6 +433,23 @@ describe("transition: OFFER", () => {
     expect(r.effects.map((e) => e.type)).toEqual(["CREATE_INTRO", "SEND", "CLOSE"]);
   });
 
+  it("OFFER: a help request opens a needs_help task before closing (no send)", () => {
+    const r = transition(base("checkin", "OFFER", known), reply({ intent: "other", needs_help: true }));
+    expect(r.state).toBe("CLOSED");
+    expect(r.effects).toEqual([
+      { type: "TASK", task: "needs_help", priority: "normal", note: "asked for help" },
+      { type: "CLOSE", reason: "done" },
+    ]);
+  });
+
+  it("OFFER: UNPARSED opens a low review task before closing", () => {
+    const r = transition(base("checkin", "OFFER"), { type: "UNPARSED", reason: "llm_unavailable" });
+    expect(r.effects).toEqual([
+      { type: "TASK", task: "review", priority: "low", note: "reply after menu unclear" },
+      { type: "CLOSE", reason: "done" },
+    ]);
+  });
+
   it("OFFER anything else closes quietly", () => {
     for (const ev of [reply({ intent: "other" }), { type: "FREE_TEXT" }, { type: "YES" }] as Event[]) {
       const r = transition(base("checkin", "OFFER"), ev);
@@ -402,10 +494,74 @@ describe("transition: global keywords", () => {
     ]);
   });
 
-  it("STOP/HELP in a closed conversation do nothing", () => {
-    for (const ev of [{ type: "STOP" }, { type: "HELP" }] as Event[]) {
-      expect(transition(base("checkin", "CLOSED"), ev).effects).toEqual([]);
+  it("inbound / IDLE STOP (no open conversation) opts out, confirms, closes", () => {
+    const r = transition(base("inbound", "IDLE"), { type: "STOP" });
+    expect(r.state).toBe("CLOSED");
+    expect(r.effects).toEqual([
+      { type: "OPT_OUT" },
+      { type: "SEND", template: "stop_confirm", key: "stop_confirm.0", purpose: "stop_confirm" },
+      { type: "CLOSE", reason: "stop" },
+    ]);
+  });
+
+  it("inbound / IDLE HELP sends help_info (compliance) and closes", () => {
+    const r = transition(base("inbound", "IDLE"), { type: "HELP" });
+    expect(r.state).toBe("CLOSED");
+    expect(r.effects).toEqual([
+      { type: "SEND", template: "help_info", key: "help_info.0", purpose: "compliance" },
+      { type: "CLOSE", reason: "done" },
+    ]);
+  });
+
+  it("STOP in a CLOSED conversation still opts out (no re-close); OPTED_OUT is a no-op", () => {
+    expect(transition(base("checkin", "CLOSED"), { type: "STOP" }).effects.map((e) => e.type)).toEqual(["OPT_OUT", "SEND"]);
+    expect(transition(base("checkin", "OPTED_OUT"), { type: "STOP" }).effects).toEqual([]);
+  });
+
+  it("HELP is answered in any state, even after opt-out", () => {
+    for (const s of ["CLOSED", "OPTED_OUT"] as State[]) {
+      const r = transition(base("checkin", s), { type: "HELP" });
+      expect(r.state).toBe(s);
+      expect(r.effects).toEqual([{ type: "SEND", template: "help_info", key: "help_info.0", purpose: "compliance" }]);
     }
+  });
+});
+
+describe("transition: staff signals in any state", () => {
+  it("needs_help mid-flow opens a needs_help task, before the send", () => {
+    const r = transition(base("checkin", "ASK_WAGE", known), reply({ wage_per_hour: 24, pay_basis: "hour", needs_help: true }));
+    expect(r.effects.map((e) => e.type)).toEqual(["SAVE_ANSWER", "TASK", "SEND"]);
+    expect(tasks(r.effects)).toEqual([{ type: "TASK", task: "needs_help", priority: "normal", note: "asked for help" }]);
+  });
+
+  it("ASK_HOW needs_help is not doubled", () => {
+    const r = transition(base("checkin", "ASK_HOW", known), reply({ needs_help: true }));
+    expect(tasks(r.effects).filter((t) => t.task === "needs_help")).toHaveLength(1);
+  });
+
+  it("'lost my job' after the menu opens an urgent lost_job task", () => {
+    const r = transition(base("checkin", "OFFER", known), reply({ employed: "no", intent: "other", confidence: 0.9 }));
+    expect(r.effects).toEqual([
+      { type: "TASK", task: "lost_job", priority: "urgent", note: "said not working (g3m)" },
+      { type: "CLOSE", reason: "done" },
+    ]);
+  });
+
+  it("ASK_EMPLOYED NO-reply is not doubled", () => {
+    const r = transition(base("checkin", "ASK_EMPLOYED", known), reply({ employed: "no", confidence: 0.9 }));
+    expect(tasks(r.effects).filter((t) => t.task === "lost_job")).toHaveLength(1);
+  });
+
+  it("a help request is never dropped, even when no row handles the reply yet", () => {
+    const r = transition(base("checkin", "ASK_EMPLOYED", known), reply({ employed: "unclear", needs_help: true, confidence: 0.4 }));
+    expect(r.state).toBe("ASK_EMPLOYED");
+    expect(r.effects).toEqual([{ type: "TASK", task: "needs_help", priority: "normal", note: "asked for help" }]);
+  });
+
+  it("no signals for wrong_number, low-confidence 'no', or 'no' to the consent ask", () => {
+    expect(transition(base("checkin", "OFFER"), reply({ employed: "no", needs_help: true, intent: "wrong_number" })).effects).toEqual([]);
+    expect(tasks(transition(base("checkin", "OFFER"), reply({ employed: "no", confidence: 0.5 })).effects)).toEqual([]);
+    expect(tasks(transition(base("consent", "ASK_CONSENT"), reply({ employed: "no" })).effects)).toEqual([]);
   });
 });
 
