@@ -563,7 +563,7 @@ describe("transition: staff signals in any state", () => {
       "wrong_number",
     ]);
     expect(tasks(transition(base("checkin", "OFFER"), reply({ employed: "no", confidence: 0.5 })).effects)).toEqual([]);
-    expect(tasks(transition(base("consent", "ASK_CONSENT"), reply({ employed: "no" })).effects)).toEqual([]);
+    expect(tasks(transition(base("consent", "ASK_CONSENT"), reply({ employed: "no" })).effects).map((t) => t.task)).toEqual(["review"]);
   });
 });
 
