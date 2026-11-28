@@ -83,6 +83,19 @@ describe("createNlu", () => {
     });
   });
 
+  it("onError receives extractor throws", async () => {
+    const errs: unknown[] = [];
+    const boom = new Error("boom");
+    const nlu = createNlu({
+      extract: async () => {
+        throw boom;
+      },
+      onError: (e) => errs.push(e),
+    });
+    await nlu.parse("más o menos", "ASK_EMPLOYED");
+    expect(errs).toEqual([boom]);
+  });
+
   it("an extractor that throws counts as failed", async () => {
     const nlu = createNlu({
       extract: async () => {

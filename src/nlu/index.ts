@@ -28,8 +28,12 @@ export interface Nlu {
   parse(body: string, state: State | null, slice?: LlmSlice): Promise<ParseResult>;
 }
 
-export function createNlu(opts: { extract?: ExtractFn }): Nlu {
-  const { extract } = opts;
+/**
+ * `onError` sees extractor throws for logging. It never receives the message body;
+ * callers must not log `err` contents that could echo it.
+ */
+export function createNlu(opts: { extract?: ExtractFn; onError?: (err: unknown) => void }): Nlu {
+  const { extract, onError } = opts;
   return {
     async parse(body, state, slice) {
       const fast = fastPath(body, state);
@@ -39,7 +43,8 @@ export function createNlu(opts: { extract?: ExtractFn }): Nlu {
       if (extract) {
         try {
           result = await extract(redact(body), slice);
-        } catch {
+        } catch (err) {
+          onError?.(err);
           result = { ok: false, reason: "failed" };
         }
       }

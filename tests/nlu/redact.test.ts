@@ -21,4 +21,28 @@ it("redacts www links and keeps trailing punctuation", () =>
 
 it("redacts street addresses", () => expect(redact("vivo en 55 Mission Street")).toBe("vivo en [address]"));
 
+it.each([
+  ["vivo en 1234 Folsom Way", "vivo en [address]"],
+  ["I live at 55 Shotwell Lane apt 3", "I live at [address]"],
+  ["Calle 24 #315", "[address]"],
+  ["vivo en la calle Mission 2100", "vivo en la [address]"],
+  ["123 Misión St", "[address]"],
+  ["10 Grove Ct, SF", "[address], SF"],
+  ["88 Pine Pl.", "[address]."],
+  ["Avenida Central 45", "[address]"],
+])("redacts address form: %s", (input, out) => expect(redact(input)).toBe(out));
+
+it.each([
+  "I work 40 hours",
+  "40 hours a week, 5 days",
+  "I make 24 an hour",
+  "son 32 horas por semana",
+])("does not over-redact hours or wages: %s", (s) => expect(redact(s)).toBe(s));
+
+it("keeps a wage next to a street name", () =>
+  expect(redact("I make $24 on Mission St")).toBe("I make $24 on Mission St"));
+
+it("keeps an hours count next to a street name", () =>
+  expect(redact("work 40 hrs on Valencia St")).toBe("work 40 hrs on Valencia St"));
+
 it("leaves text without PII unchanged", () => expect(redact("sí, sigo en Tartine")).toBe("sí, sigo en Tartine"));
