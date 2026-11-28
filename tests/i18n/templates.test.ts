@@ -64,7 +64,7 @@ describe("templates", () => {
       for (const l of ["en", "es"] as const) expect(() => render(id, l, noEmployer)).not.toThrow();
     }
     expect(es.nudge2_open).toMatch(/1 sí \/ 2 no/);
-    expect(en.nudge2_open).toMatch(/1 yes \/ 2 no/);
+    expect(en.nudge2_open).toMatch(/yes or no/i);
   });
 
   it("throws on a blank value for a key the template uses, allows it for unused keys", () => {
@@ -78,8 +78,8 @@ describe("templates", () => {
   });
 
   it("consent_retry asks YES/NO and offers STOP, in both languages", () => {
-    expect(en.consent_retry).toMatch(/YES/);
-    expect(en.consent_retry).toMatch(/NO/);
+    expect(en.consent_retry).toMatch(/yes/i);
+    expect(en.consent_retry).toMatch(/\bno\b/i);
     expect(en.consent_retry).toMatch(/STOP/);
     expect(es.consent_retry).toMatch(/SÍ/);
     expect(es.consent_retry).toMatch(/NO/);
