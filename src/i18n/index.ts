@@ -17,6 +17,9 @@ export type TemplateId =
   | "ask_job"
   | "nudge1"
   | "nudge2"
+  /** Nudges for an open ask (employer unknown): pick by ConvCtx.employerName, like checkin_ask_open. */
+  | "nudge1_open"
+  | "nudge2_open"
   | "ask_wage"
   | "ask_how"
   | "offer_menu"
@@ -47,8 +50,9 @@ export const CONSENT_WORDING = "consent-ask-v1";
 const TEMPLATES: Record<Lang, Record<TemplateId, string>> = { en, es };
 
 /**
- * Fill `{key}` placeholders. Only defined values are substituted; a missing value leaves its
- * `{key}` in place and the render throws, so a half-filled text never goes out.
+ * Fill `{key}` placeholders. Only defined, non-blank values are substituted; a missing or blank
+ * value for a key the template uses throws, so a half-filled text ("still working at ?") never
+ * goes out. Keys the template does not use may be "" (R19: `months` outside check-ins).
  */
 export function render(id: TemplateId, lang: Lang, vars: TemplateVars): string {
   const values = vars as unknown as Record<string, string | undefined>;
@@ -56,8 +60,11 @@ export function render(id: TemplateId, lang: Lang, vars: TemplateVars): string {
   // Single pass over the template, so braces inside a value (e.g. an employer name) are left alone.
   const text = TEMPLATES[lang][id].replace(/\{([^{}]*)\}/g, (match, key: string) => {
     const v = Object.hasOwn(values, key) ? values[key] : undefined;
-    if (v === undefined) missing.push(match);
-    return v === undefined ? match : v;
+    if (v === undefined || v.trim() === "") {
+      missing.push(match);
+      return match;
+    }
+    return v;
   });
   if (missing.length) throw new Error(`template ${id}/${lang}: no value for ${missing.join(", ")}`);
   return text;

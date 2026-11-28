@@ -13,6 +13,8 @@ export const en: Record<TemplateId, string> = {
   ask_job: "Great! Where are you working, and what's your job title?",
   nudge1: "Hi {name}, just checking: are you still working at {employer}? YES or NO is fine.",
   nudge2: "Last try from {staff}: still working at {employer}? Reply 1 yes / 2 no.",
+  nudge1_open: "Hi {name}, just checking: are you working right now? YES or NO is fine.",
+  nudge2_open: "Last try from {staff}: are you working right now? Reply 1 yes / 2 no.",
   ask_wage: "Great! About how much do you make an hour, and about how many hours a week? (Like: 22, 30 hrs)",
   ask_how: "Thanks. How's it going there? Anything we can help with?",
   offer_menu: "Thanks {name}! Want something back? Reply 1 for average pay of grads in similar jobs, 2 for job openings, 3 to meet another grad.",
