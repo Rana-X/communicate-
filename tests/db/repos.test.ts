@@ -208,6 +208,12 @@ describe("conversations", () => {
       close_reason: "timeout",
     });
     expect(listOpenConversations(db).map((c) => c.id)).toEqual([c2]);
+    // closing again keeps the first close
+    closeConversation(db, c1, "stop", "2026-12-04T00:00:00.000Z");
+    expect(getConversation(db, c1)).toMatchObject({
+      closed_at: "2026-12-03T00:00:00.000Z",
+      close_reason: "timeout",
+    });
   });
 });
 
