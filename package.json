@@ -12,7 +12,12 @@
     "start": "tsx src/index.ts",
     "seed": "tsx scripts/seed.ts",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --passWithNoTests"
+    "test": "vitest run --passWithNoTests",
+    "tick": "tsx scripts/tick.ts",
+    "import:csv": "tsx scripts/import-csv.ts",
+    "sandbox:base": "tsx scripts/sandbox-base.ts",
+    "report": "tsx scripts/report.ts",
+    "dry-run:legacy": "tsx scripts/legacy-dry-run.ts"
   },
   "license": "MIT",
   "dependencies": {

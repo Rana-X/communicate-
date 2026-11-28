@@ -28,6 +28,16 @@ const Env = z
     /** Free plan allows 200 calls/day; stay under it. */
     MONDAY_DAILY_CALL_BUDGET: z.coerce.number().int().positive().default(150),
 
+    /** Photon Spectrum cloud project (iMessage). See scripts/spectrum-echo.ts. */
+    SPECTRUM_PROJECT_ID: z.string().default(""),
+    SPECTRUM_PROJECT_SECRET: z.string().default(""),
+    /** Staff contact shown in HELP / crisis templates. Fill in on site (design §15 Q11). */
+    STAFF_FIRST_NAME: z.string().default("Sam"),
+    STAFF_PHONE: z.string().default("(415) 555-0100"),
+    ORG_NAME: z.string().default("Farming Hope"),
+    /** Minutes between Airtable pushes (default 12h). */
+    AIRTABLE_PUSH_INTERVAL_MIN: z.coerce.number().int().positive().default(720),
+
     DB_PATH: z.string().default("./data/still-there.db"),
     CHANNEL: z.enum(["console", "imessage"]).default("console"),
 
