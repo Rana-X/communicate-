@@ -86,7 +86,7 @@ export type Partner = { id: number; name: string };
 
 /** trim, collapse spaces, lowercase, strip diacritics ("Sí" → "si"). For matching only. */
 function clean(raw: string): string {
-  return raw.normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+  return raw.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
 }
 
 /** Lowercased, trimmed inputs that mean "no value": null with confidence 1. */
@@ -111,13 +111,21 @@ const toCents = (n: number): number => Math.round(n * 100);
 // Wage
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * Basis words. Hour basis comes only from a RATE form ("/hr", "per hour", "an hour", "hourly",
+ * "la hora"), rewritten to the token `hourrate` first: a count ("40 hrs", "32 hours", "24 h") is
+ * hours typed in a wage cell, not a wage. Plural counts ("days", "weeks", …) are unknown words.
+ */
 const BASIS_WORDS: Record<Exclude<PayBasis, "gig" | "unknown">, readonly string[]> = {
-  hour: ["hour", "hours", "hourly", "hr", "hrs", "h", "hora", "horas"],
-  day: ["day", "days", "daily", "dia", "dias", "diario"],
-  week: ["week", "weeks", "weekly", "wk", "semana", "semanal"],
-  month: ["month", "months", "monthly", "mo", "mes", "mensual"],
-  year: ["year", "years", "yearly", "yr", "annual", "annually", "salary", "salaried", "ano", "anual"],
+  hour: ["hourrate"],
+  day: ["day", "daily", "dia", "diario"],
+  week: ["week", "weekly", "wk", "semana", "semanal"],
+  month: ["month", "monthly", "mo", "mes", "mensual"],
+  year: ["year", "yearly", "yr", "annual", "annually", "salary", "salaried", "ano", "anual"],
 };
+const HOUR_RATE_RE = /\/\s*(?:hr|h|hour|hora)\b|\b(?:per|an|a|la|por|the|each)\s+(?:hour|hr|hora)\b|\bhourly\b/g;
+/** Leftover characters that are fine next to an amount. Anything else (`?`, `~`, `+`, `*`, brackets…) → unparsed. */
+const OK_CHARS_RE = /^[a-z0-9\s$\/.,\-–—]*$/;
 /** Words allowed next to an amount without making it "free text". */
 const FILLER = new Set(["paid", "pay", "by", "the", "per", "a", "an", "each", "every", "por", "la", "el", "al", "usd", "dollars", "dolares"]);
 const GIG_RE = /\b(percentage|percent|gig|depends|varies|porcentaje|depende|varia)\b/;
@@ -140,14 +148,15 @@ function fixLookAlikes(s: string): { text: string; fixed: boolean } {
   return { text, fixed };
 }
 
-/** Basis named by the words left after removing the amount; null if any word is unknown. */
+/** Basis named by the words left after removing the amount; null if any word or symbol is unknown. */
 function basisFromWords(rest: string): PayBasis | "none" | null {
-  const words = rest.split(/[^a-z0-9]+/).filter(Boolean);
+  if (!OK_CHARS_RE.test(rest)) return null; // "24?", "~24", "24+": staff doubt or extra text
+  const words = rest.replace(HOUR_RATE_RE, " hourrate ").split(/[^a-z0-9]+/).filter(Boolean);
   let basis: PayBasis | "none" = "none";
   for (const w of words) {
     if (FILLER.has(w)) continue;
     const hit = (Object.keys(BASIS_WORDS) as (keyof typeof BASIS_WORDS)[]).find((b) => BASIS_WORDS[b].includes(w));
-    if (!hit) return null; // free text next to the number
+    if (!hit) return null; // free text (or an hours count) next to the number
     if (basis !== "none" && basis !== hit) return null; // two bases named
     basis = hit;
   }
@@ -160,9 +169,11 @@ export function normalizeWage(raw: string): Normalized<WageValue> {
 
   const { text, fixed } = fixLookAlikes(s0.replace(/(\d),(\d{3})\b/g, "$1$2"));
   const numbers = text.match(/\d+(?:\.\d+)?/g) ?? [];
+  const gig = (): Normalized<WageValue> => result({ wageCents: null, payBasis: "gig", payAmountCents: null }, 1, ["pay_not_hourly"]);
 
+  if (text.includes("%")) return gig(); // a percentage is never an hourly wage
   if (numbers.length === 0) {
-    if (GIG_RE.test(text)) return result({ wageCents: null, payBasis: "gig", payAmountCents: null }, 1, ["pay_not_hourly"]);
+    if (GIG_RE.test(text)) return gig();
     if (NOT_WORKING_RE.test(text)) return result({ wageCents: null, payBasis: "unknown", payAmountCents: null, employedHint: "no" }, 1);
     return unparsed();
   }
@@ -184,6 +195,10 @@ export function normalizeWage(raw: string): Normalized<WageValue> {
   const confidence = fixUp ? 0.6 : 1;
   const reasons: ReviewReason[] = [];
 
+  if (isRange && basis === "hour") {
+    // hourly range: midpoint is the stated amount only; nobody stated that wage
+    return result({ wageCents: null, payBasis: "hour", payAmountCents: amount }, confidence, ["low_confidence"]);
+  }
   if (basis === "hour" || (basis === "none" && !isRange)) {
     if (amount < toCents(WAGE_BAND_USD.min) || amount > toCents(WAGE_BAND_USD.max)) reasons.push("wage_out_of_band");
     if (fixUp) reasons.push("low_confidence");
@@ -251,11 +266,11 @@ function parseFullDate(raw: string, s: string): [string, "day" | "month", number
     return validYmd(+m[3]!, +m[1]!, +m[2]!) ? [iso(+m[3]!, +m[1]!, +m[2]!), "day", 1] : null;
   }
   if ((m = /^([a-z]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?\s*,?\s*(\d{4})$/.exec(s))) {
-    const mo = MONTHS[m[1]!];
+    const mo = Object.hasOwn(MONTHS, m[1]!) ? MONTHS[m[1]!] : undefined;
     return mo && validYmd(+m[3]!, mo, +m[2]!) ? [iso(+m[3]!, mo, +m[2]!), "day", 1] : null;
   }
   if ((m = /^([a-z]+)\.?\s*,?\s*(\d{4})$/.exec(s))) {
-    const mo = MONTHS[m[1]!];
+    const mo = Object.hasOwn(MONTHS, m[1]!) ? MONTHS[m[1]!] : undefined;
     return mo ? [iso(+m[2]!, mo, 1), "month", 0.8] : null;
   }
   return null;

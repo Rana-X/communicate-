@@ -55,8 +55,19 @@ describe("normalizeWage", () => {
     ["$52,000 per year", "year", 5200000],
   ])("%s -> basis %s, amount kept", (raw, basis, cents) =>
     expect(normalizeWage(raw)).toMatchObject({ value: { wageCents: null, payBasis: basis, payAmountCents: cents }, reasons: ["pay_not_hourly"] }));
-  it("hourly range keeps the midpoint as the wage, reviewed", () =>
-    expect(normalizeWage("18-20 an hour")).toMatchObject({ value: { wageCents: 1900, payBasis: "hour" }, needs_review: true, reasons: ["low_confidence"] }));
+  it("hourly range keeps the midpoint as the stated amount only, reviewed", () =>
+    expect(normalizeWage("18-20 an hour")).toMatchObject({
+      value: { wageCents: null, payBasis: "hour", payAmountCents: 1900 },
+      needs_review: true,
+      reasons: ["low_confidence"],
+    }));
+  // review fix I1: counts, percentages and doubt marks are never an auto-accepted hourly wage
+  it.each(["40 hrs", "32 hours", "24 h", "24?", "~24", "24+", "150 days", "2 years"])("wage %j -> unparsed, never auto-accepted", (raw) =>
+    expect(normalizeWage(raw)).toMatchObject({ value: null, needs_review: true, reasons: ["unparsed"] }));
+  it.each(["20%", "10-20%", "15 % of sales"])("wage %j -> gig, review", (raw) =>
+    expect(normalizeWage(raw)).toMatchObject({ value: { payBasis: "gig", wageCents: null }, needs_review: true }));
+  it.each(["24/hr", "24/h", "24 /hour", "24 per hour", "22 an hour", "24 hourly", "18 por hora"])("rate form %j -> hourly, confidence 1", (raw) =>
+    expect(normalizeWage(raw)).toMatchObject({ value: { payBasis: "hour" }, confidence: 1, needs_review: false }));
   it("a bare range has unknown basis and no hourly wage", () =>
     expect(normalizeWage("130-150").value).toMatchObject({ wageCents: null, payBasis: "unknown" }));
   it("a number with free text around it is unparsed, not guessed", () =>
@@ -89,6 +100,8 @@ describe("normalizeDate", () => {
     expect(normalizeDate("2026-03-05T05:00:00.000Z", dctx)).toMatchObject({ value: "2026-03-04", precision: "day", confidence: 1 }));
   it("null words -> null, no review", () => expect(normalizeDate("n/a", dctx)).toMatchObject({ value: null, needs_review: false }));
   it("free text -> unparsed", () => expect(normalizeDate("sometime last spring", dctx)).toMatchObject({ value: null, reasons: ["unparsed"] }));
+  it.each(["constructor 2024", "constructor 4, 2024"])("prototype keys are not months: %j -> unparsed", (raw) =>
+    expect(normalizeDate(raw, dctx)).toMatchObject({ value: null, reasons: ["unparsed"] }));
 });
 
 describe("normalizeHours", () => {
