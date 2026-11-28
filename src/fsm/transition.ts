@@ -18,6 +18,7 @@ import type { ConversationKind, ReviewReason } from "../db/types.js";
 import { CONSENT_WORDING, type TemplateId } from "../i18n/index.js";
 import { MIN_CONFIDENCE, WAGE_REVIEW_BAND, type ReplyExtraction } from "../nlu/schemas.js";
 import type { CheckinPatch, ConvCtx, Effect, Event, SendPurpose, State, TimeoutKind } from "./states.js";
+import { MID_FLOW_STATES } from "./timeouts.js";
 
 export interface TransitionInput {
   kind: ConversationKind;
@@ -296,13 +297,11 @@ function intentRow(s: Step, x: ReplyExtraction): TransitionResult | null {
 // 3. TIMEOUT rows (dueTimeout in timeouts.ts decides which one fires)
 // ---------------------------------------------------------------------------------------------
 
-const MID_FLOW_STATES: readonly State[] = ["ASK_JOB", "ASK_WAGE", "ASK_HOW", "OFFER"];
-
 function timeoutRow(s: Step, which: TimeoutKind): TransitionResult | null {
   const { state, kind } = s.input;
   if (which === "midFlowSilence") {
     // Partial answers were saved as they came in; closing keeps them.
-    const midFlow = MID_FLOW_STATES.includes(state) || (state === "IDLE" && kind === "inbound");
+    const midFlow = MID_FLOW_STATES.has(state) || (state === "IDLE" && kind === "inbound");
     return midFlow ? s.emit({ type: "CLOSE", reason: "timeout" }).to("CLOSED") : null;
   }
   if (state === "ASK_EMPLOYED" && kind === "checkin") {
@@ -339,7 +338,7 @@ function timeoutRow(s: Step, which: TimeoutKind): TransitionResult | null {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 3. Per-state rows
+// 4. Per-state rows
 // ---------------------------------------------------------------------------------------------
 
 const idle: Row = (s, event) => {
@@ -379,6 +378,9 @@ function inboundIdle(s: Step, event: Event): TransitionResult | null {
   return null;
 }
 
+/** Person events in ASK_CONSENT that are not a clear YES / NO (W3 review T7-I1). */
+const CONSENT_UNCLEAR_EVENTS: readonly Event["type"][] = ["UNPARSED", "REPLY", "FREE_TEXT", "WAGE", "CHOICE"];
+
 const askConsent: Row = (s, event) => {
   if (s.input.kind !== "consent") return null;
   if (event.type === "YES") {
@@ -391,8 +393,10 @@ const askConsent: Row = (s, event) => {
   if (event.type === "NO") {
     return s.emit({ type: "OPT_OUT" }).send("stop_confirm").emit({ type: "CLOSE", reason: "declined" }).to("CLOSED");
   }
-  // Unclear answer to the consent ask: never read as consent. Thanks text goes out as consent_ask (R13).
-  if (event.type === "UNPARSED" || (event.type === "REPLY" && event.extraction.confidence < MIN_CONFIDENCE)) {
+  // Anything but YES / NO (UNPARSED, any REPLY — "sure, sounds good" at 0.9 included — free text,
+  // a number, a menu digit): never read as consent, never dropped. Staff follow up. Thanks goes
+  // out as consent_ask (R13). stop / help / wrong_number REPLYs were already taken by intentRow.
+  if (CONSENT_UNCLEAR_EVENTS.includes(event.type)) {
     return s.send("thanks_review").task("review", "normal", "consent reply unclear").emit({ type: "CLOSE", reason: "review" }).to("CLOSED");
   }
   return null;
@@ -554,7 +558,7 @@ const ROWS: Partial<Record<State, Row>> = {
 // ---------------------------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------------------------
-// 4. Staff signals (any state)
+// 5. Staff signals (any state)
 // ---------------------------------------------------------------------------------------------
 
 /**

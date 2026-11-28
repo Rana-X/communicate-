@@ -115,6 +115,24 @@ describe("low confidence / unclear", () => {
     }
   });
 
+  it("a confident non-keyword consent reply ('sure, sounds good') reaches staff, never read as consent (T7-I1)", () => {
+    for (const ev of [
+      reply({ employed: "yes", confidence: 0.95 }),
+      reply({ intent: "other", confidence: 0.9 }),
+      { type: "FREE_TEXT" },
+      { type: "WAGE", cents: 2400 },
+      { type: "CHOICE", option: 3 },
+    ] as Event[]) {
+      const r = transition(base("consent", "ASK_CONSENT", { seq: 1, firstAskAt: T0 }), ev);
+      expect(r.state, ev.type).toBe("CLOSED");
+      expect(r.effects).toEqual([
+        { type: "SEND", template: "thanks_review", key: "thanks_review.1", purpose: "consent_ask" },
+        { type: "TASK", task: "review", priority: "normal", note: "consent reply unclear" },
+        { type: "CLOSE", reason: "review" },
+      ]);
+    }
+  });
+
   it("ASK_CONSENT never records consent from an unclear reply", () => {
     const r = transition(base("consent", "ASK_CONSENT", { seq: 1 }), reply({ employed: "yes", confidence: 0.5 }));
     expect(ofType(r.effects, "CONSENT")).toEqual([]);
