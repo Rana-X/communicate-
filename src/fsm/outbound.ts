@@ -1,0 +1,106 @@
+/**
+ * The single outbound gate. This is the ONLY module that calls the channel's send method
+ * (tests/fsm/sendGuard.test.ts enforces it). Order, always:
+ *   1. canSend (consent / status / language gate)  -> not ok: "blocked", nothing written
+ *   2. render the template (every outbound text is a template)
+ *   3. reserveOutbound: the message row, keyed by dedupe_key, BEFORE sending -> taken: "duplicate"
+ *   4. channel send -> row marked sent / failed
+ * See docs/design.md §6 and §13.
+ */
+import { canSend } from "../compliance/consent.js";
+import { getConversation, saveConversation } from "../db/repos/conversations.js";
+import { markOutbound, reserveOutbound } from "../db/repos/messages.js";
+import { deactivateChannel, getPerson, primaryChannel, setPersonStatus } from "../db/repos/people.js";
+import { openTask } from "../db/repos/tasks.js";
+import type { Lang } from "../db/types.js";
+import { render, type TemplateId, type TemplateVars } from "../i18n/index.js";
+import { enqueue } from "../sync/outbox.js";
+import type { EngineDeps } from "./engine.js";
+import { MILESTONE_MONTHS, type CheckinMilestone, type ConvCtx, type SendPurpose } from "./states.js";
+
+export interface SendRequest {
+  personId: number;
+  conversationId: number | null;
+  template: TemplateId;
+  dedupeKey: string;
+  purpose: SendPurpose;
+}
+
+export type SendResult = "sent" | "blocked" | "duplicate" | "failed";
+
+/** Consecutive failed sends before the number is treated as dead (design §6a). */
+const MAX_FAILS = 2;
+
+/** "1 month" / "3 months", "1 mes" / "3 meses". */
+export function monthsLabel(m: CheckinMilestone, lang: Lang): string {
+  const n = MILESTONE_MONTHS[m];
+  if (lang === "es") return n === 1 ? "1 mes" : `${n} meses`;
+  return n === 1 ? "1 month" : `${n} months`;
+}
+
+function convCtx(deps: EngineDeps, conversationId: number | null): Partial<ConvCtx> {
+  if (conversationId === null) return {};
+  const conv = getConversation(deps.db, conversationId);
+  if (!conv) return {};
+  try {
+    return JSON.parse(conv.ctx_json) as Partial<ConvCtx>;
+  } catch {
+    return {};
+  }
+}
+
+export async function sendTemplate(deps: EngineDeps, req: SendRequest): Promise<SendResult> {
+  const { db, cfg } = deps;
+  const gate = canSend(db, req.personId, req.purpose);
+  if (!gate.ok) return "blocked";
+  const channel = primaryChannel(db, req.personId);
+  const person = getPerson(db, req.personId);
+  if (!channel || !person) return "blocked";
+
+  const ctx = convCtx(deps, req.conversationId);
+  const vars: TemplateVars = {
+    name: person.first_name,
+    staff: cfg.staffName,
+    org: cfg.orgName,
+    staffPhone: cfg.staffPhone,
+    employer: ctx.employerName ?? (person.lang === "es" ? "tu trabajo" : "your job"),
+    months: ctx.milestone ? monthsLabel(ctx.milestone, person.lang) : "", // R19
+  };
+  const body = render(req.template, person.lang, vars);
+
+  const at = deps.clock.now().toISOString();
+  const messageId = reserveOutbound(db, {
+    personId: req.personId,
+    conversationId: req.conversationId,
+    body,
+    templateId: req.template,
+    dedupeKey: req.dedupeKey,
+    at,
+  });
+  if (messageId === null) return "duplicate";
+
+  try {
+    await deps.channel.send(channel.e164, body);
+  } catch {
+    markOutbound(db, messageId, "failed");
+    recordFailure(deps, req.personId, channel.id, at);
+    return "failed";
+  }
+  markOutbound(db, messageId, "sent");
+  db.prepare("UPDATE contact_channels SET fail_count = 0 WHERE id = ?").run(channel.id);
+  if (req.conversationId !== null) saveConversation(db, req.conversationId, { lastOutAt: at }, at);
+  return "sent";
+}
+
+/** fail_count + 1; two in a row -> channel inactive, person unreachable, staff task (design §6a). */
+function recordFailure(deps: EngineDeps, personId: number, channelId: number, at: string): void {
+  const { db } = deps;
+  db.prepare("UPDATE contact_channels SET fail_count = fail_count + 1 WHERE id = ?").run(channelId);
+  const row = db.prepare("SELECT fail_count FROM contact_channels WHERE id = ?").get(channelId) as { fail_count: number };
+  if (row.fail_count < MAX_FAILS) return;
+  deactivateChannel(db, channelId, at);
+  const status = getPerson(db, personId)?.status;
+  if (status !== "do_not_contact" && status !== "erased") setPersonStatus(db, personId, "unreachable", at);
+  const task = openTask(db, { personId, type: "system", priority: "normal", note: "texts not delivering: number turned off" }, at);
+  if (task.created) enqueue(db, "task_sink", "tasks", task.id);
+}
