@@ -227,7 +227,7 @@ describe("transition: check-in happy path", () => {
     expect(r.state).toBe("ASK_WAGE");
   });
 
-  it("employed rows wait for Task 7 on low confidence, unclear, or stop/help/wrong_number intents", () => {
+  it("employed rows never fire on low confidence, unclear, or stop/help/wrong_number intents (Task 7 rows win)", () => {
     for (const ev of [
       reply({ employed: "yes", confidence: 0.5 }),
       reply({ employed: "unclear" }),
@@ -236,8 +236,9 @@ describe("transition: check-in happy path", () => {
       reply({ employed: "yes", intent: "help" }),
     ]) {
       const r = transition(base("checkin", "ASK_EMPLOYED", known), ev);
-      expect(r.state).toBe("ASK_EMPLOYED");
-      expect(r.effects).toEqual([]);
+      expect(saves(r.effects)).toEqual([]);
+      expect(tasks(r.effects).filter((t) => t.task === "lost_job")).toEqual([]);
+      expect(r.state).not.toBe("ASK_WAGE");
     }
   });
 
@@ -552,14 +553,15 @@ describe("transition: staff signals in any state", () => {
     expect(tasks(r.effects).filter((t) => t.task === "lost_job")).toHaveLength(1);
   });
 
-  it("a help request is never dropped, even when no row handles the reply yet", () => {
+  it("a help request is never dropped, even on an unclear reply", () => {
     const r = transition(base("checkin", "ASK_EMPLOYED", known), reply({ employed: "unclear", needs_help: true, confidence: 0.4 }));
-    expect(r.state).toBe("ASK_EMPLOYED");
-    expect(r.effects).toEqual([{ type: "TASK", task: "needs_help", priority: "normal", note: "asked for help" }]);
+    expect(tasks(r.effects)[0]).toEqual({ type: "TASK", task: "needs_help", priority: "normal", note: "asked for help" });
   });
 
   it("no signals for wrong_number, low-confidence 'no', or 'no' to the consent ask", () => {
-    expect(transition(base("checkin", "OFFER"), reply({ employed: "no", needs_help: true, intent: "wrong_number" })).effects).toEqual([]);
+    expect(tasks(transition(base("checkin", "OFFER"), reply({ employed: "no", needs_help: true, intent: "wrong_number" })).effects).map((t) => t.task)).toEqual([
+      "wrong_number",
+    ]);
     expect(tasks(transition(base("checkin", "OFFER"), reply({ employed: "no", confidence: 0.5 })).effects)).toEqual([]);
     expect(tasks(transition(base("consent", "ASK_CONSENT"), reply({ employed: "no" })).effects)).toEqual([]);
   });
