@@ -76,11 +76,12 @@ export function saveConversation(
 
 export function closeConversation(db: DatabaseSync, id: number, reason: string, at: string): void {
   db.prepare(
-    "UPDATE conversations SET closed_at = ?, close_reason = ?, updated_at = ? WHERE id = ?",
+    // Already closed: keep the first close time and reason.
+    "UPDATE conversations SET closed_at = ?, close_reason = ?, updated_at = ? WHERE id = ? AND closed_at IS NULL",
   ).run(at, reason, at, id);
 }
 
-/** Conversations of these kinds created at or after sinceIso (daily rate cap). */
+/** Conversations of these kinds created at or after sinceIso (send rate cap). */
 export function countStartedSince(
   db: DatabaseSync,
   sinceIso: string,
