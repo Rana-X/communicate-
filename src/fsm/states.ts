@@ -71,6 +71,7 @@ export type SendPurpose =
 export type CloseReason = "done" | "timeout" | "stop" | "review" | "staff_takeover" | "superseded" | "declined" | "wrong_number";
 
 import type { PayBasis } from "../data/normalize.js";
+import type { ReviewReason } from "../db/types.js";
 export type { PayBasis };
 
 /** Per-conversation context the transition function reads. */
@@ -94,6 +95,10 @@ export interface CheckinPatch {
   payAmountCents?: number;
   hoursPerWeek?: number;
   needsHelp?: boolean;
+  /** A value in this reply went to review (not saved as-is). Sticky: never reset by a later patch. */
+  needsReview?: boolean;
+  /** Why it went to review; written with `needsReview` (T5 fix round 1, W2 review item 5). */
+  reviewReason?: ReviewReason | null;
   confidence?: number;
 }
 
