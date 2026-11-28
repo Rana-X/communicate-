@@ -8,15 +8,9 @@ import type { TaskType } from "../sync/taskSink.js";
 /*
  * `PayBasis` and `ReviewReason` are owned by src/data/normalize.ts (T15a, built in parallel).
  * Until that lands they are declared here, structurally identical to the schema CHECK lists.
- * At the W1 merge: replace both with `import type { PayBasis, ReviewReason } from "../data/normalize.js"`.
  */
-export type PayBasis = "hour" | "day" | "week" | "month" | "year" | "gig" | "unknown";
-export type ReviewReason =
-  | "low_confidence"
-  | "wage_out_of_band"
-  | "pay_not_hourly"
-  | "unparsed"
-  | "conflict";
+import type { PayBasis, ReviewReason } from "../data/normalize.js";
+export type { PayBasis, ReviewReason };
 
 export type Lang = "en" | "es";
 export type PersonStatus =

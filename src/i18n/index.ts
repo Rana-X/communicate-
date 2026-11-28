@@ -5,8 +5,8 @@
 import { en } from "./en.js";
 import { es } from "./es.js";
 
-// TODO(merge W1, R17): replace with `import type { Lang } from "../db/types.js"` (structurally identical).
-export type Lang = "en" | "es";
+import type { Lang } from "../db/types.js";
+export type { Lang };
 
 export type TemplateId =
   | "consent_ask"

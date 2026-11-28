@@ -70,9 +70,8 @@ export type SendPurpose =
 
 export type CloseReason = "done" | "timeout" | "stop" | "review" | "staff_takeover" | "superseded" | "declined" | "wrong_number";
 
-// TODO(merge W1): replace with `import type { PayBasis } from "../data/normalize.js"` once T15a lands
-// (same members as checkins.pay_basis in schema.sql).
-export type PayBasis = "hour" | "day" | "week" | "month" | "year" | "gig" | "unknown";
+import type { PayBasis } from "../data/normalize.js";
+export type { PayBasis };
 
 /** Per-conversation context the transition function reads. */
 export interface ConvCtx {
