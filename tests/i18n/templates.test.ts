@@ -47,7 +47,37 @@ describe("templates", () => {
 
   it("substitutes values and picks the language", () => {
     expect(render("checkin_ask", "es", { ...vars, months: "3 meses" })).toBe(
-      "Hola Maria, soy Sam. ¡Ya pasaron 3 meses desde tu graduación! ¿Sigues trabajando en Sunrise Bakery? Responde SÍ o NO.",
+      "Hola Maria, soy Sam. ¡Ya hace 3 meses que te graduaste! ¿Sigues trabajando en Sunrise Bakery? Responde SÍ o NO.",
     );
+  });
+
+  it("ES check-in reads right at one month (g1m)", () => {
+    expect(render("checkin_ask", "es", { ...vars, months: "1 mes" })).toMatch(/¡Ya hace 1 mes que te graduaste!/);
+    expect(render("checkin_ask_open", "es", { ...vars, months: "1 mes" })).toMatch(/¡Ya hace 1 mes que te graduaste!/);
+  });
+
+  it("open nudges name no employer and render without one", () => {
+    const noEmployer = { ...vars, employer: "" };
+    for (const id of ["nudge1_open", "nudge2_open"] as const) {
+      expect(en[id]).not.toMatch(/\{employer\}/);
+      expect(es[id]).not.toMatch(/\{employer\}/);
+      for (const l of ["en", "es"] as const) expect(() => render(id, l, noEmployer)).not.toThrow();
+    }
+    expect(es.nudge2_open).toMatch(/1 sí \/ 2 no/);
+    expect(en.nudge2_open).toMatch(/1 yes \/ 2 no/);
+  });
+
+  it("throws on a blank value for a key the template uses, allows it for unused keys", () => {
+    expect(() => render("nudge1", "en", { ...vars, employer: "" })).toThrow(/\{employer\}/);
+    expect(() => render("checkin_ask", "es", { ...vars, name: "  " })).toThrow(/\{name\}/);
+    expect(render("stop_confirm", "en", { ...vars, months: "" })).not.toMatch(/\{\w+\}/);
+  });
+
+  it("ES crisis says the line is not watched 24 hours", () => {
+    expect(es.crisis).toMatch(/24 horas/);
+  });
+
+  it("ES stop confirm offers the Spanish re-subscribe word too", () => {
+    expect(es.stop_confirm).toMatch(/VOLVER o START/);
   });
 });
