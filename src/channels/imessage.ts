@@ -199,11 +199,22 @@ export class IMessageChannel implements Channel {
     // Bot-initiated: unverified on Free/Pro (shared-mode space.create is local, so a refusal
     // would surface at send). Refusals become NoSpaceError; transient failures are rethrown.
     try {
-      const space = await this.app.openSpace(key);
-      const sent = await space.send(body);
-      this.spaces.set(key, space);
-      return sent?.id ? { providerId: sent.id } : {};
+      // Free plan: a bot-initiated send can hang instead of failing. Give up after 8 s so the
+      // serial queue is never blocked; the person texts first and we reply in their Space.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new NoSpaceError(to, { cause: new Error("bot-initiated send timed out") })), 8_000);
+      });
+      try {
+        const space = await Promise.race([this.app.openSpace(key), timeout]);
+        const sent = await Promise.race([space.send(body), timeout]);
+        this.spaces.set(key, space);
+        return sent?.id ? { providerId: sent.id } : {};
+      } finally {
+        clearTimeout(timer);
+      }
     } catch (err) {
+      if (err instanceof NoSpaceError) throw err;
       if (isRefusal(err)) throw new NoSpaceError(to, { cause: err });
       throw err;
     }

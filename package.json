@@ -17,7 +17,8 @@
     "import:csv": "tsx scripts/import-csv.ts",
     "sandbox:base": "tsx scripts/sandbox-base.ts",
     "report": "tsx scripts/report.ts",
-    "dry-run:legacy": "tsx scripts/legacy-dry-run.ts"
+    "dry-run:legacy": "tsx scripts/legacy-dry-run.ts",
+    "table": "tsx scripts/table.ts"
   },
   "license": "MIT",
   "dependencies": {
