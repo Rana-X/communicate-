@@ -6,11 +6,11 @@
  * outbound gate). So consent changes (CONSENT / OPT_OUT / OPT_IN) are on file before the
  * confirmation text is gated, and a crash between commit and send is covered by dedupe keys.
  *
- * Dedupe key = prefix + effect key:
- *   - `checkin:<checkin_id>:` when the conversation has a check-in (a restarted check-in never
- *     re-sends its ask),
- *   - `consent:<person_id>:` for consent conversations (the consent ask goes out once, ever),
- *   - `conv:<id>:` otherwise.
+ * Dedupe keys:
+ *   - the first ask of a check-in: `checkin:<checkin_id>:ask` (a restarted check-in never re-sends it),
+ *   - the consent ask: `consent:<person_id>:ask` (the consent ask goes out once, ever),
+ *   - everything else: `conv:<conversation_id>:<template>.<seq>`, so a second conversation for the
+ *     same check-in or person never collides with the first one's replies (W3 review I3).
  */
 import type { DatabaseSync } from "node:sqlite";
 import { applyStart, applyStop, recordConsent } from "../compliance/consent.js";
@@ -26,16 +26,18 @@ import { localDate } from "../scheduler/quietHours.js";
 import { enqueue } from "../sync/outbox.js";
 import type { TaskType } from "../sync/taskSink.js";
 import type { EngineDeps } from "./engine.js";
-import { sendTemplate } from "./outbound.js";
+import type { TemplateId } from "../i18n/index.js";
+import { sendTemplate, type SendResult } from "./outbound.js";
 import { TIMEOUTS, type CheckinPatch, type Effect } from "./states.js";
 import type { TransitionResult } from "./transition.js";
 
 type SendEffect = Extract<Effect, { type: "SEND" }>;
 
-export function dedupePrefix(conv: Pick<ConversationRow, "id" | "kind" | "checkin_id" | "person_id">): string {
-  if (conv.checkin_id !== null) return `checkin:${conv.checkin_id}:`;
-  if (conv.kind === "consent") return `consent:${conv.person_id}:`;
-  return `conv:${conv.id}:`;
+/** The dedupe key for one SEND of this conversation (see the header). */
+export function dedupeKey(conv: Pick<ConversationRow, "id" | "kind" | "checkin_id" | "person_id">, e: SendEffect): string {
+  if (conv.checkin_id !== null && (e.template === "checkin_ask" || e.template === "checkin_ask_open")) return `checkin:${conv.checkin_id}:ask`;
+  if (conv.kind === "consent" && e.template === "consent_ask") return `consent:${conv.person_id}:ask`;
+  return `conv:${conv.id}:${e.key}`;
 }
 
 /** Run `fn` in one transaction (BEGIN/COMMIT, ROLLBACK on throw). */
@@ -56,39 +58,53 @@ export async function runEffects(deps: EngineDeps, conv: ConversationRow, effect
   await runSends(deps, conv, sends);
 }
 
+export interface StepOutcome {
+  conv: ConversationRow;
+  /** One result per SEND effect, in order. */
+  sends: { template: TemplateId; result: SendResult }[];
+}
+
 /**
  * Save a transition result: conversation state + ctx + nudges and every non-SEND effect in one
- * transaction, then the SENDs. `prepare` runs first inside the same transaction (e.g. opening the
- * conversation) and returns the row the step belongs to.
+ * transaction, then the SENDs. `prepare` runs first inside the same transaction: it may re-check
+ * the conversation (throw to abort), open one, and store the inbound message, so "message
+ * received" and "message applied" commit together (W3 review C1).
  */
 export async function commitStep(
   deps: EngineDeps,
-  prepare: () => ConversationRow,
+  prepare: () => { conv: ConversationRow; inboundMessageId?: number },
   result: TransitionResult,
-  inboundMessageId?: number,
-): Promise<ConversationRow> {
+): Promise<StepOutcome> {
   const at = deps.clock.now().toISOString();
   let conv!: ConversationRow;
   const sends = inTransaction(deps.db, () => {
-    conv = prepare();
+    const p = prepare();
+    conv = p.conv;
     saveConversation(deps.db, conv.id, { state: result.state, ctxJson: JSON.stringify(result.ctx), nudgesSent: result.nudgesSent }, at);
-    return applyRecords(deps, conv, result.effects, inboundMessageId);
+    return applyRecords(deps, conv, result.effects, p.inboundMessageId);
   });
-  await runSends(deps, conv, sends);
-  return conv;
+  return { conv, sends: await runSends(deps, conv, sends) };
 }
 
-async function runSends(deps: EngineDeps, conv: ConversationRow, sends: SendEffect[]): Promise<void> {
-  const prefix = dedupePrefix(conv);
+/** Each SEND through the gate, in order. One throwing send (e.g. render) never drops the rest. */
+async function runSends(deps: EngineDeps, conv: ConversationRow, sends: SendEffect[]): Promise<StepOutcome["sends"]> {
+  const out: StepOutcome["sends"] = [];
   for (const e of sends) {
-    await sendTemplate(deps, {
-      personId: conv.person_id,
-      conversationId: conv.id,
-      template: e.template,
-      dedupeKey: prefix + e.key,
-      purpose: e.purpose,
-    });
+    let result: SendResult;
+    try {
+      result = await sendTemplate(deps, {
+        personId: conv.person_id,
+        conversationId: conv.id,
+        template: e.template,
+        dedupeKey: dedupeKey(conv, e),
+        purpose: e.purpose,
+      });
+    } catch {
+      result = "failed";
+    }
+    out.push({ template: e.template, result });
   }
+  return out;
 }
 
 /** Apply every non-SEND effect (caller holds the transaction). Returns the SENDs, in order. */
@@ -197,8 +213,20 @@ function task(
     },
     at,
   );
-  if (t.created) enqueue(deps.db, "task_sink", "tasks", t.id, priority === "urgent");
+  if (t.created) {
+    enqueue(deps.db, "task_sink", "tasks", t.id, priority === "urgent");
+    return;
+  }
+  // Already open (one per person + type): raise it when this one is more urgent (W3 review I4),
+  // e.g. an open "asked for help" task when crisis words come in.
+  const current = deps.db.prepare("SELECT priority FROM tasks WHERE id = ?").get(t.id) as { priority: keyof typeof RANK };
+  if (RANK[priority] > RANK[current.priority]) {
+    deps.db.prepare("UPDATE tasks SET priority = ?, note = ? WHERE id = ?").run(priority, note, t.id);
+    enqueue(deps.db, "task_sink", "tasks", t.id, priority === "urgent");
+  }
 }
+
+const RANK = { low: 0, normal: 1, urgent: 2 } as const;
 
 /** STOP closes everything open (design §6a): the person's open intro requests end as opt_out. */
 function closeOpenIntros(db: DatabaseSync, personId: number, at: string): void {

@@ -98,7 +98,7 @@ describe("check-in flows", () => {
     // Every outbound row is marked sent, keyed by the check-in.
     const out = messageRows().filter((m) => m.direction === "out");
     expect(out.map((m) => m.status)).toEqual(["sent", "sent", "sent", "sent", "sent"]);
-    expect(out[0]!.dedupe_key).toBe(`checkin:${id}:checkin_ask.0`);
+    expect(out[0]!.dedupe_key).toBe(`checkin:${id}:ask`);
   });
 
   it("runs the ES path with 'sí' and Spanish templates", async () => {
@@ -527,6 +527,94 @@ describe("crisis (R-crisis)", () => {
     applyStop(db, personId, T0);
     expect(await handleInbound(deps, inMsg(phone, "stop\nquiero morir"))).toBe("handled");
     expect(bodies()).toEqual([render("crisis", "en", vEn)]);
+  });
+});
+
+describe("W3 review fixes", () => {
+  it("C1: a throw before the step commits, then a replay of the same STOP, opts the person out", async () => {
+    const { personId, phone } = makePerson(db);
+    const real = deps.nlu;
+    let calls = 0;
+    deps.nlu = {
+      parse: async (...args) => {
+        calls += 1;
+        if (calls === 1) throw new Error("boom");
+        return real.parse(...args);
+      },
+    };
+    await expect(handleInbound(deps, inMsg(phone, "STOP", "p-stop"))).rejects.toThrow("boom");
+    expect(messageRows()).toEqual([]); // nothing stored: the replay is not a duplicate
+    expect(listTasks(db)).toContainEqual(expect.objectContaining({ type: "system", priority: "urgent", person_id: personId }));
+    expect(await handleInbound(deps, inMsg(phone, "STOP", "p-stop"))).toBe("handled");
+    expect(getPerson(db, personId)!.status).toBe("opted_out");
+    expect(bodies()).toEqual([render("stop_confirm", "en", vEn)]);
+  });
+
+  it("C1: a throw inside the step transaction rolls the stored message back too", async () => {
+    const { personId, phone } = makePerson(db);
+    await startCheckin(deps, g3m(personId));
+    db.exec("CREATE TEMP TRIGGER boom BEFORE INSERT ON consent_events BEGIN SELECT RAISE(ABORT, 'boom'); END;");
+    await expect(handleInbound(deps, inMsg(phone, "ALTO", "p-alto"))).rejects.toThrow();
+    expect(messageRows().filter((m) => m.direction === "in")).toEqual([]);
+    expect(getActiveConversation(db, personId)!.state).toBe("ASK_EMPLOYED"); // state not half-applied
+    db.exec("DROP TRIGGER boom");
+    expect(await handleInbound(deps, inMsg(phone, "ALTO", "p-alto"))).toBe("handled");
+    expect(getPerson(db, personId)!.status).toBe("opted_out");
+    expect(bodies().at(-1)).toBe(render("stop_confirm", "en", vEn));
+  });
+
+  it("I1: two texts from one person at once are applied in order", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const real = deps.nlu;
+    deps.nlu = { parse: async (...args) => (await gate, real.parse(...args)) };
+    const { personId, phone } = makePerson(db);
+    await startCheckin(deps, g3m(personId));
+    const a = handleInbound(deps, inMsg(phone, "yes"));
+    const b = handleInbound(deps, inMsg(phone, "$24"));
+    release();
+    expect(await Promise.all([a, b])).toEqual(["handled", "handled"]);
+    expect(bodies().slice(1)).toEqual([render("ask_wage", "en", vEn), render("ask_how", "en", vEn)]);
+    expect(getActiveConversation(db, personId)!.state).toBe("ASK_HOW");
+  });
+
+  it("I2: a failed first ask leaves the check-in due and a later start re-sends it", async () => {
+    const { personId } = makePerson(db);
+    const id = g3m(personId);
+    deps.channel.failNext = true;
+    expect(await startCheckin(deps, id)).toBe("blocked");
+    expect(getCheckin(db, id)).toMatchObject({ status: "due", sent_at: null });
+    expect(getActiveConversation(db, personId)).toBeUndefined();
+    expect(await startCheckin(deps, id)).toBe("started");
+    expect(bodies()).toEqual([render("checkin_ask", "en", vEn)]);
+    expect(getCheckin(db, id)!.status).toBe("sent");
+    const out = messageRows().filter((m) => m.direction === "out");
+    expect(out).toHaveLength(1);
+    expect(out[0]!.status).toBe("sent");
+  });
+
+  it("I3: a restarted check-in re-uses only the ask key; later replies still go out", async () => {
+    const { personId, phone } = makePerson(db);
+    const id = g3m(personId);
+    await startCheckin(deps, id);
+    closeConversation(db, getActiveConversation(db, personId)!.id, "timeout", T0);
+    db.prepare("UPDATE checkins SET status = 'due' WHERE id = ?").run(id);
+    expect(await startCheckin(deps, id)).toBe("started");
+    expect(deps.channel.sent).toHaveLength(1); // the ask is not repeated
+    await handleInbound(deps, inMsg(phone, "yes"));
+    expect(bodies()).toEqual([render("checkin_ask", "en", vEn), render("ask_wage", "en", vEn)]);
+  });
+
+  it("I4: crisis words raise an open normal needs_help task to urgent and queue the alert", async () => {
+    const { personId, phone } = makePerson(db);
+    const t = db
+      .prepare("INSERT INTO tasks(person_id, type, priority, note, created_at) VALUES (?, 'needs_help', 'normal', 'asked for help', ?) RETURNING id")
+      .get(personId, T0) as { id: number };
+    expect(await handleInbound(deps, inMsg(phone, "I want to die"))).toBe("handled");
+    expect(bodies()).toEqual([render("crisis", "en", vEn)]);
+    const tasks = listTasks(db).filter((x) => x.type === "needs_help");
+    expect(tasks).toEqual([expect.objectContaining({ id: t.id, priority: "urgent", note: "crisis words" })]);
+    expect(takeDue(db, "task_sink", T0, 10)).toContainEqual(expect.objectContaining({ row_id: t.id, urgent: 1 }));
   });
 });
 

@@ -69,14 +69,15 @@ export async function sendTemplate(deps: EngineDeps, req: SendRequest): Promise<
   const body = render(req.template, person.lang, vars);
 
   const at = deps.clock.now().toISOString();
-  const messageId = reserveOutbound(db, {
-    personId: req.personId,
-    conversationId: req.conversationId,
-    body,
-    templateId: req.template,
-    dedupeKey: req.dedupeKey,
-    at,
-  });
+  const messageId =
+    reserveOutbound(db, {
+      personId: req.personId,
+      conversationId: req.conversationId,
+      body,
+      templateId: req.template,
+      dedupeKey: req.dedupeKey,
+      at,
+    }) ?? retakeFailed(deps, req, body, at);
   if (messageId === null) return "duplicate";
 
   try {
@@ -92,6 +93,21 @@ export async function sendTemplate(deps: EngineDeps, req: SendRequest): Promise<
   return "sent";
 }
 
+/**
+ * The key is taken, but by a send that FAILED (never reached the person): claim that row again
+ * (back to queued) so the text can be retried (W3 review I2). Queued or sent rows stay duplicates.
+ */
+function retakeFailed(deps: EngineDeps, req: SendRequest, body: string, at: string): number | null {
+  const row = deps.db
+    .prepare(
+      `UPDATE messages SET status = 'queued', body = ?, conversation_id = ?, at = ?
+       WHERE dedupe_key = ? AND direction = 'out' AND status = 'failed'
+       RETURNING id`,
+    )
+    .get(body, req.conversationId, at, req.dedupeKey) as { id: number } | undefined;
+  return row?.id ?? null;
+}
+
 /** fail_count + 1; two in a row -> channel inactive, person unreachable, staff task (design §6a). */
 function recordFailure(deps: EngineDeps, personId: number, channelId: number, at: string): void {
   const { db } = deps;
@@ -100,7 +116,8 @@ function recordFailure(deps: EngineDeps, personId: number, channelId: number, at
   if (row.fail_count < MAX_FAILS) return;
   deactivateChannel(db, channelId, at);
   const status = getPerson(db, personId)?.status;
-  if (status !== "do_not_contact" && status !== "erased") setPersonStatus(db, personId, "unreachable", at);
+  // Never overwrite a stronger status: an opt-out must survive a dead number (W3 review M6).
+  if (status === "active" || status === "paused") setPersonStatus(db, personId, "unreachable", at);
   const task = openTask(db, { personId, type: "system", priority: "normal", note: "texts not delivering: number turned off" }, at);
   if (task.created) enqueue(db, "task_sink", "tasks", task.id);
 }

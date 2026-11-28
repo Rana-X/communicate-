@@ -10,9 +10,9 @@ import type { Channel, InboundMessage } from "../channels/channel.js";
 import { canSend, currentConsent } from "../compliance/consent.js";
 import { buildContextCard } from "../data/contextCard.js";
 import { getCheckin, updateCheckin } from "../db/repos/checkins.js";
-import { getActiveConversation, getConversation, openConversation } from "../db/repos/conversations.js";
+import { closeConversation, getActiveConversation, getConversation, openConversation } from "../db/repos/conversations.js";
 import { insertInbound, setLlmJson } from "../db/repos/messages.js";
-import { findPersonByNumber } from "../db/repos/people.js";
+import { findPersonByNumber, getPerson } from "../db/repos/people.js";
 import { openTask } from "../db/repos/tasks.js";
 import type { ConversationKind, ConversationRow } from "../db/types.js";
 import type { TemplateId } from "../i18n/index.js";
@@ -21,7 +21,7 @@ import type { LlmSlice, Nlu } from "../nlu/index.js";
 import { enqueue } from "../sync/outbox.js";
 import type { Clock } from "../util/clock.js";
 import { normalizeUsPhone } from "../util/phone.js";
-import { commitStep } from "./effects.js";
+import { commitStep, inTransaction } from "./effects.js";
 import type { ConvCtx, Effect, Event, TimeoutKind } from "./states.js";
 import { transition, type TransitionInput, type TransitionResult } from "./transition.js";
 
@@ -110,32 +110,72 @@ export async function handleInbound(deps: EngineDeps, msg: InboundMessage): Prom
   const e164 = normalizeUsPhone(msg.from);
   const person = e164 ? findPersonByNumber(db, e164) : undefined;
   if (!person) {
-    const stored = insertInbound(db, { personId: null, conversationId: null, body: msg.body, providerId: msg.providerId, at });
-    if (stored === null) return "duplicate";
-    // No reply. The note never carries the number or the text.
-    const t = openTask(db, { personId: null, type: "system", priority: "low", note: "unknown number texted" }, at);
-    if (t.created) enqueue(db, "task_sink", "tasks", t.id);
-    return "unknown_number";
+    // Stored + task in one transaction: a replay after a failure is processed again.
+    return inTransaction(db, () => {
+      const stored = insertInbound(db, { personId: null, conversationId: null, body: msg.body, providerId: msg.providerId, at });
+      if (stored === null) return "duplicate" as const;
+      // No reply. The note never carries the number or the text.
+      const t = openTask(db, { personId: null, type: "system", priority: "low", note: "unknown number texted" }, at);
+      if (t.created) enqueue(db, "task_sink", "tasks", t.id);
+      return "unknown_number" as const;
+    });
   }
 
-  const active = getActiveConversation(db, person.id);
-  const messageId = insertInbound(db, { personId: person.id, conversationId: active?.id ?? null, body: msg.body, providerId: msg.providerId, at });
-  if (messageId === null) return "duplicate";
+  const personId = person.id;
+  return withPersonLock(db, personId, async () => {
+    try {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await inboundStep(deps, personId, msg);
+        } catch (err) {
+          if (err instanceof StaleStep && attempt < 2) continue; // changed under us (other process): redo
+          throw err;
+        }
+      }
+    } catch (err) {
+      if (err instanceof DuplicateInbound) return "duplicate";
+      reportUnprocessed(deps, personId);
+      throw err;
+    }
+  });
+}
+
+/**
+ * One attempt at an inbound text. Nothing is written until the final transaction, which stores
+ * the message (the dedupe marker), opens the conversation if needed, saves the new state and
+ * applies the effects together. Any throw rolls all of it back, so a redelivery of the same
+ * provider id is processed again instead of being dropped as a duplicate (W3 review C1).
+ */
+async function inboundStep(deps: EngineDeps, personId: number, msg: InboundMessage): Promise<InboundOutcome> {
+  const { db } = deps;
+  const at = deps.clock.now().toISOString();
+  if (inboundExists(db, msg.providerId)) return "duplicate";
+  const person = getPerson(db, personId)!;
+  const active = getActiveConversation(db, personId);
+  const store = (conversationId: number | null): number => {
+    const id = insertInbound(db, { personId, conversationId, body: msg.body, providerId: msg.providerId, at });
+    if (id === null) throw new DuplicateInbound();
+    return id;
+  };
 
   let event: Event;
   let crisis = false;
+  let llmJson: string | undefined;
   if (person.status === "opted_out") {
     // Keywords only: an opted-out person's text never reaches the LLM.
     const fast = msg.nonText ? null : fastPath(msg.body, null);
     event = fast?.type === "STOP" && crisisBesideStop(msg.body) ? { type: "CRISIS" } : (fast ?? { type: "FREE_TEXT" });
-    if (!OPTED_OUT_PASS.includes(event.type)) return "ignored_opted_out";
+    if (!OPTED_OUT_PASS.includes(event.type)) {
+      store(active?.id ?? null); // kept for the record, no reply
+      return "ignored_opted_out";
+    }
   } else if (msg.nonText) {
     event = { type: "NON_TEXT" };
   } else {
     const slice: LlmSlice = { lang: person.lang, question: lastQuestion(db, active?.id) };
     const parsed = await deps.nlu.parse(msg.body, active?.state ?? null, slice);
     event = parsed.event;
-    if (parsed.llmJson !== undefined) setLlmJson(db, messageId, parsed.llmJson);
+    llmJson = parsed.llmJson;
     crisis = event.type === "STOP" && crisisBesideStop(msg.body);
   }
 
@@ -158,13 +198,14 @@ export async function handleInbound(deps: EngineDeps, msg: InboundMessage): Prom
   await commitStep(
     deps,
     () => {
-      if (active) return active;
-      const conv = openIdle(deps, person.id, "inbound", { seq: 0 }, at);
-      db.prepare("UPDATE messages SET conversation_id = ? WHERE id = ?").run(conv.id, messageId);
-      return conv;
+      // Re-check inside the transaction: the step was computed against `active` (W3 review I1).
+      if (!sameConversation(getActiveConversation(db, personId), active)) throw new StaleStep();
+      const conv = active ?? openIdle(deps, personId, "inbound", { seq: 0 }, at);
+      const inboundMessageId = store(conv.id);
+      if (llmJson !== undefined) setLlmJson(db, inboundMessageId, llmJson);
+      return { conv, inboundMessageId };
     },
     result,
-    messageId,
   );
   return "handled";
 }
@@ -172,51 +213,138 @@ export async function handleInbound(deps: EngineDeps, msg: InboundMessage): Prom
 /** First contact: send the one-time consent ask. */
 export async function startConsent(deps: EngineDeps, personId: number): Promise<"started" | "blocked"> {
   const { db } = deps;
-  if (getActiveConversation(db, personId)) return "blocked";
-  if (!canSend(db, personId, "consent_ask").ok) return "blocked";
-  const at = deps.clock.now().toISOString();
-  const ctx: ConvCtx = { seq: 0 };
-  const result = transition({ kind: "consent", state: "IDLE", ctx, nudgesSent: 0, now: at }, { type: "BEGIN_CONSENT" });
-  await commitStep(deps, () => openIdle(deps, personId, "consent", ctx, at), result);
-  return "started";
+  return withPersonLock(db, personId, async () => {
+    if (getActiveConversation(db, personId)) return "blocked";
+    if (!canSend(db, personId, "consent_ask").ok) return "blocked";
+    const at = deps.clock.now().toISOString();
+    const ctx: ConvCtx = { seq: 0 };
+    const result = transition({ kind: "consent", state: "IDLE", ctx, nudgesSent: 0, now: at }, { type: "BEGIN_CONSENT" });
+    await commitStep(deps, () => ({ conv: openIdle(deps, personId, "consent", ctx, at) }), result);
+    return "started";
+  });
 }
 
 /**
  * Start a due check-in. Blocked while another conversation is open or the gate says no.
- * Consent explicitly declined -> the check-in is skipped (`no_consent`). A check-in that already
- * ran (answered / no_response / review / skipped) is never restarted; a `sent` one may be (its
- * ask is deduped by `checkin:<id>:`).
+ * Consent explicitly declined -> the check-in is skipped (`no_consent`). Only a `due` check-in
+ * starts. If the first ask fails or is blocked at send time, the conversation is closed and the
+ * check-in goes back to `due` (not recorded as sent), so the next tick retries it (W3 review I2).
  */
 export async function startCheckin(deps: EngineDeps, checkinId: number): Promise<"started" | "blocked"> {
   const { db } = deps;
-  const checkin = getCheckin(db, checkinId);
-  if (!checkin || checkin.milestone === "pulse") return "blocked";
-  if (checkin.status !== "due" && checkin.status !== "sent") return "blocked";
-  const personId = checkin.person_id;
-  if (getActiveConversation(db, personId)) return "blocked";
-  if (!canSend(db, personId, "checkin").ok) {
-    if (currentConsent(db, personId, "texts") === false && checkin.status === "due") {
-      updateCheckin(db, checkinId, { status: "skipped", skip_reason: "no_consent" });
+  const first = getCheckin(db, checkinId);
+  if (!first) return "blocked";
+  const personId = first.person_id;
+  return withPersonLock(db, personId, async () => {
+    const checkin = getCheckin(db, checkinId)!;
+    if (checkin.milestone === "pulse" || checkin.status !== "due") return "blocked";
+    if (getActiveConversation(db, personId)) return "blocked";
+    if (!canSend(db, personId, "checkin").ok) {
+      if (currentConsent(db, personId, "texts") === false) {
+        updateCheckin(db, checkinId, { status: "skipped", skip_reason: "no_consent" });
+      }
+      return "blocked";
     }
-    return "blocked";
-  }
 
-  const now = deps.clock.now();
-  const at = now.toISOString();
-  const card = buildContextCard(db, personId, now);
-  // The slice this conversation used, kept for audit. Never sent to the LLM.
-  const ctx = { seq: 0, employerName: card.job.employer, card: { program: card.program, job: card.job } } as ConvCtx;
-  const result = transition({ kind: "checkin", state: "IDLE", ctx, nudgesSent: 0, now: at }, { type: "MILESTONE_DUE", milestone: checkin.milestone });
-  await commitStep(deps, () => openIdle(deps, personId, "checkin", ctx, at, checkinId), result);
-  return "started";
+    const now = deps.clock.now();
+    const at = now.toISOString();
+    const card = buildContextCard(db, personId, now);
+    // The slice this conversation used, kept for audit. Never sent to the LLM.
+    const ctx = { seq: 0, employerName: card.job.employer, card: { program: card.program, job: card.job } } as ConvCtx;
+    const result = transition({ kind: "checkin", state: "IDLE", ctx, nudgesSent: 0, now: at }, { type: "MILESTONE_DUE", milestone: checkin.milestone });
+    const out = await commitStep(deps, () => ({ conv: openIdle(deps, personId, "checkin", ctx, at, checkinId) }), result);
+
+    const ask = out.sends[0]?.result;
+    if (ask === "failed" || ask === "blocked") {
+      inTransaction(db, () => {
+        closeConversation(db, out.conv.id, "send_failed", at);
+        updateCheckin(db, checkinId, { status: "due", sent_at: null });
+      });
+      return "blocked";
+    }
+    return "started";
+  });
 }
 
-/** Fire a timeout (tick decides which one is due, timeouts.ts `dueTimeout`). Closed conversation: no-op. */
+/**
+ * Fire a timeout (tick decides which one is due, timeouts.ts `dueTimeout`). Closed conversation:
+ * no-op. If the conversation changed between the read and the commit, the timeout is dropped;
+ * the next tick re-decides it.
+ */
 export async function applyTimeout(deps: EngineDeps, conversationId: number, which: TimeoutKind): Promise<void> {
-  const conv = getConversation(deps.db, conversationId);
-  if (!conv || conv.closed_at !== null) return;
-  const at = deps.clock.now().toISOString();
-  const result = transition(inputFor(conv, at), { type: "TIMEOUT", which });
-  if (result.effects.length === 0 && result.state === conv.state && result.nudgesSent === conv.nudges_sent) return;
-  await commitStep(deps, () => conv, result);
+  const { db } = deps;
+  const first = getConversation(db, conversationId);
+  if (!first) return;
+  await withPersonLock(db, first.person_id, async () => {
+    const conv = getConversation(db, conversationId);
+    if (!conv || conv.closed_at !== null) return;
+    const at = deps.clock.now().toISOString();
+    const result = transition(inputFor(conv, at), { type: "TIMEOUT", which });
+    if (result.effects.length === 0 && result.state === conv.state && result.nudgesSent === conv.nudges_sent) return;
+    try {
+      await commitStep(
+        deps,
+        () => {
+          if (!sameConversation(getConversation(db, conversationId), conv)) throw new StaleStep();
+          return { conv };
+        },
+        result,
+      );
+    } catch (err) {
+      if (!(err instanceof StaleStep)) throw err;
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-person ordering and step integrity (W3 review C1 / I1)
+// ---------------------------------------------------------------------------------------------
+
+/** The conversation changed between computing a step and committing it. */
+class StaleStep extends Error {}
+/** The same provider id was stored by a concurrent delivery. */
+class DuplicateInbound extends Error {}
+
+const locks = new WeakMap<DatabaseSync, Map<number, Promise<unknown>>>();
+
+/**
+ * Run `fn` after every earlier engine call for the same person (in this process) has finished.
+ * handleInbound awaits the NLU mid-step; without this a second text, or a timeout, could apply
+ * against a stale conversation. A failed call never blocks the next one.
+ */
+export function withPersonLock<T>(db: DatabaseSync, personId: number, fn: () => Promise<T>): Promise<T> {
+  let byPerson = locks.get(db);
+  if (!byPerson) {
+    byPerson = new Map();
+    locks.set(db, byPerson);
+  }
+  const map = byPerson;
+  const run = (map.get(personId) ?? Promise.resolve()).then(() => fn());
+  const tail = run.catch(() => undefined);
+  map.set(personId, tail);
+  void tail.then(() => {
+    if (map.get(personId) === tail) map.delete(personId);
+  });
+  return run;
+}
+
+/** Same open conversation, unchanged (state, ctx, nudges, open/closed)? Both absent counts as same. */
+function sameConversation(a: ConversationRow | undefined, b: ConversationRow | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a.id === b.id && a.state === b.state && a.ctx_json === b.ctx_json && a.nudges_sent === b.nudges_sent && a.closed_at === b.closed_at;
+}
+
+function inboundExists(db: DatabaseSync, providerId: string): boolean {
+  return db.prepare("SELECT 1 FROM messages WHERE provider_id = ?").get(providerId) !== undefined;
+}
+
+/** A text arrived but could not be applied: tell staff now (best effort; the error is rethrown). */
+function reportUnprocessed(deps: EngineDeps, personId: number): void {
+  try {
+    const at = deps.clock.now().toISOString();
+    const t = openTask(deps.db, { personId, type: "system", priority: "urgent", note: "inbound text not processed" }, at);
+    if (t.created) enqueue(deps.db, "task_sink", "tasks", t.id, true);
+  } catch {
+    /* the database itself may be the problem; the caller still sees the original error */
+  }
 }
