@@ -72,6 +72,30 @@ describe("fastPath state-aware", () => {
     expect(fastPath(b, "ASK_CONSENT")).toEqual({ type: "NO" }),
   );
   it("yes outside a yes/no state is null", () => expect(fastPath("yes", "ASK_WAGE")).toBeNull());
+  it.each([
+    "yes",
+    "Y",
+    "yeah",
+    "yep",
+    "Sure!",
+    "ok",
+    "okay 👍",
+    "Yes please",
+    "Sí",
+    "si",
+    "claro",
+    "Sí claro",
+    "claro que sí!",
+    "Está bien",
+    "dale",
+    "sí claro, está bien",
+    "Ok, dale",
+    "yes, sure",
+  ])("consent affirmative %j is YES in ASK_CONSENT", (b) => expect(fastPath(b, "ASK_CONSENT")).toEqual({ type: "YES" }));
+  it.each(["si pero no los domingos", "ok why", "claro que no", "yes no", "si y gano 24", "y no", "maybe", "sure, who is this"])(
+    "%j is never consent",
+    (b) => expect(fastPath(b, "ASK_CONSENT")?.type).not.toBe("YES"),
+  );
   it("'1' is CHOICE in OFFER, not YES", () => expect(fastPath("1", "OFFER")).toEqual({ type: "CHOICE", option: 1 }));
   it.each([
     ["3", "IDLE", 3],
@@ -88,8 +112,26 @@ describe("fastPath state-aware", () => {
     ["18 por hora", 1800],
     ["$19.5/hour", 1950],
   ] as const)("%s is a wage in ASK_WAGE", (b, c) => expect(fastPath(b, "ASK_WAGE")).toEqual({ type: "WAGE", cents: c }));
+  // I2: the ask_wage prompt's own example ("22, 30 hrs" / "22, 30 horas") must parse without the LLM.
+  it.each([
+    ["22, 30 hrs", 2200, 30],
+    ["22, 30 horas", 2200, 30],
+    ["$24.50 la hora, 32 horas", 2450, 32],
+    ["22 y 30 horas", 2200, 30],
+    ["$22/hr and 40 hours a week", 2200, 40],
+    ["22 an hour, 30 hrs/week", 2200, 30],
+    ["18 por hora, 25 horas por semana", 1800, 25],
+    ["22 30 h", 2200, 30],
+  ] as const)("%j is wage + hours in ASK_WAGE", (b, c, h) =>
+    expect(fastPath(b, "ASK_WAGE")).toEqual({ type: "WAGE", cents: c, hoursPerWeek: h }),
+  );
+  it.each(["22, 300 hrs", "22, 30", "1900, 40 hrs", "22, 30 hrs every two weeks"])("%j is not wage + hours", (b) =>
+    expect(fastPath(b, "ASK_WAGE")).toBeNull(),
+  );
   it("'1900 every two weeks' is not a wage", () => expect(fastPath("1900 every two weeks", "ASK_WAGE")).toBeNull());
-  it.each(["$900 a week", "24 and 30 hours", "about 24", "1900"])("%s is not a bare hourly wage", (b) =>
+  it("'24 and 30 hours' is wage + hours (I2), not a bare wage", () =>
+    expect(fastPath("24 and 30 hours", "ASK_WAGE")).toEqual({ type: "WAGE", cents: 2400, hoursPerWeek: 30 }));
+  it.each(["$900 a week", "about 24", "1900"])("%s is not a bare hourly wage", (b) =>
     expect(fastPath(b, "ASK_WAGE")).toBeNull(),
   );
   it.each(["40 hrs", "32 h", "40 hour", "40 horas", "24hr", "40 hours"])("hours count %s is never a wage", (b) =>

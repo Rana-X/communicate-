@@ -50,7 +50,8 @@ export type Event =
   | { type: "BEGIN_CONSENT" } // first contact: send the consent ask
   | { type: "YES" }
   | { type: "NO" }
-  | { type: "WAGE"; cents: number } // fast path read a bare hourly number ("22", "$24")
+  /** Fast path read a bare hourly number ("22", "$24"), optionally with hours ("22, 30 hrs"). */
+  | { type: "WAGE"; cents: number; hoursPerWeek?: number }
   | { type: "FREE_TEXT" }
   | { type: "CRISIS" }
   | { type: "WRONG_NUMBER" }

@@ -8,6 +8,7 @@ export const es: Record<TemplateId, string> = {
   consent_ask: "Hola {name}, soy {staff} de {org}. ¿Podemos mandarte unos mensajes cortos sobre tu trabajo (más o menos al mes y a los 3, 6 y 12 meses)? El equipo lee las respuestas; quienes nos financian solo ven totales. Es opcional. Responde SÍ o NO. Responde ALTO cuando quieras. Pueden aplicarse tarifas de mensajes y datos.",
   consent_nudge: "Hola {name}, soy {staff} otra vez. ¿Está bien mandarte unos mensajes sobre tu trabajo? Responde SÍ o NO.",
   consent_yes: "¡Gracias {name}! Te escribiremos de vez en cuando. Responde ALTO cuando quieras.",
+  consent_retry: "Perdón {name}, no te entendí. Responde SÍ para recibir los mensajes sobre tu trabajo, o NO o ALTO para no recibirlos.",
   checkin_ask: "Hola {name}, soy {staff}. ¡Ya hace {months} que te graduaste! ¿Sigues trabajando en {employer}? Responde SÍ o NO.",
   checkin_ask_open: "Hola {name}, soy {staff}. ¡Ya hace {months} que te graduaste! ¿Estás trabajando ahora? Responde SÍ o NO.",
   ask_job: "¡Qué bien! ¿Dónde trabajas y cuál es tu puesto?",

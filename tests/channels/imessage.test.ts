@@ -30,6 +30,15 @@ describe("toInbound", () => {
     expect(toInbound(dm, { id: "g3", direction: "outbound", content: { type: "text", text: "hi" }, sender, timestamp: d })).toBeNull();
   });
 
+  it("normalizes a phone sender to E.164 and keeps email handles raw", () => {
+    const at = (id: string) => toInbound(dm, { id: "g", direction: "inbound", content: { type: "text", text: "x" }, sender: { id }, timestamp: d })?.from;
+    expect(at("+1 (415) 555-0101")).toBe("+14155550101");
+    expect(at("4155550101")).toBe("+14155550101");
+    expect(at("+525512345678")).toBe("+525512345678");
+    expect(at("grad@example.com")).toBe("grad@example.com");
+    expect(at("4155550101@example.com")).toBe("4155550101@example.com");
+  });
+
   it("drops messages with no sender", () => {
     expect(toInbound(dm, { id: "g4", direction: "inbound", content: { type: "text", text: "hi" }, timestamp: d })).toBeNull();
     expect(toInbound(dm, { id: "g5", direction: "inbound", content: { type: "text", text: "hi" }, sender: { id: "" }, timestamp: d })).toBeNull();
@@ -230,6 +239,44 @@ describe("IMessageChannel (fake app, no network)", () => {
     expect(group.send).not.toHaveBeenCalled();
     expect(dmSpace.send).not.toHaveBeenCalled();
     expect(app.openSpace).toHaveBeenCalledWith("+14155550109");
+  });
+
+  // Integration review I5: the engine sends to E.164; Spectrum's sender.id may be formatted differently.
+  for (const raw of ["+1 (415) 555-0101", "4155550101", "1-415-555-0101"]) {
+    it(`reuses the Space of inbound "${raw}" for send("+14155550101")`, async () => {
+      const app = fakeApp();
+      const ch = IMessageChannel.fromApp(app);
+      const space = fakeSpace(`any;-;${raw}`);
+      app.push(space, inboundText("g1", raw, "hola"));
+      expect(await take(ch, 1)).toMatchObject([{ from: "+14155550101" }]);
+      await ch.send("+14155550101", "hi");
+      expect(space.send).toHaveBeenCalledWith("hi");
+      expect(app.openSpace).not.toHaveBeenCalled();
+    });
+  }
+
+  it("send() to a formatted number hits the E.164 cache and opens with E.164", async () => {
+    const app = fakeApp();
+    const ch = IMessageChannel.fromApp(app);
+    const space = fakeSpace("any;-;+14155550101");
+    app.push(space, inboundText("g1", "+14155550101", "hola"));
+    await take(ch, 1);
+    await ch.send("(415) 555-0101", "hi");
+    expect(space.send).toHaveBeenCalledWith("hi");
+    await ch.send("415.555.0199", "cold");
+    expect(app.openSpace).toHaveBeenCalledWith("+14155550199");
+  });
+
+  it("keeps an email handle as-is (never turned into a phone)", async () => {
+    const app = fakeApp();
+    const ch = IMessageChannel.fromApp(app);
+    const space = fakeSpace("any;-;4155550101@example.com");
+    app.push(space, inboundText("g1", "4155550101@example.com", "hola"));
+    expect(await take(ch, 1)).toMatchObject([{ from: "4155550101@example.com" }]);
+    await ch.send("4155550101@example.com", "hi");
+    expect(space.send).toHaveBeenCalledWith("hi");
+    await ch.send("+14155550101", "other person");
+    expect(app.openSpace).toHaveBeenCalledWith("+14155550101");
   });
 
   it("stop() stops the app", async () => {
