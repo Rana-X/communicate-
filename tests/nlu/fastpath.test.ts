@@ -27,8 +27,26 @@ describe("fastPath keywords (whole message, any state)", () => {
   it("'volver a trabajar' is not START", () => expect(fastPath("volver a trabajar", "IDLE")).toBeNull());
 });
 
+describe("fastPath merged bubbles (debounce joins with \\n)", () => {
+  it.each(["STOP\nplease", "sí\nALTO", "STOP\nSTOP", "ok\nSTOP", "Baja!\r\nthanks", "start\nSTOP"])(
+    "%j is STOP (any line exactly a keyword)",
+    (b) => expect(fastPath(b, "ASK_EMPLOYED")).toEqual({ type: "STOP" }),
+  );
+  it("STOP on one line beats crisis words on another", () =>
+    expect(fastPath("I feel unsafe\nstop", "ASK_HOW")).toEqual({ type: "STOP" }));
+  it.each([
+    ["hola\nSTART", "START"],
+    ["hi\nayuda", "HELP"],
+  ] as const)("%j is %s", (b, t) => expect(fastPath(b, "OPTED_OUT")).toEqual({ type: t }));
+  it("crisis beats a HELP line", () => expect(fastPath("help\nI want to die", "ASK_HOW")).toEqual({ type: "CRISIS" }));
+  it.each(["no stop\nplease", "stop texting\nmy cousin", "me dieron\nde baja ok"])("%j is not STOP (no line is only a keyword)", (b) =>
+    expect(fastPath(b, "ASK_EMPLOYED")?.type).not.toBe("STOP"),
+  );
+  it("other rules stay whole-message: 'si\\n24' is not YES", () => expect(fastPath("si\n24", "ASK_EMPLOYED")).toBeNull());
+});
+
 describe("fastPath crisis (substring, any state)", () => {
-  it.each(["I want to hurt myself", "me quiero morir", "I'm getting evicted tonight", "no tengo dónde dormir", "Quiero hacerme daño"])(
+  it.each(["I want to hurt myself", "me quiero morir", "I'm getting evicted tonight", "no tengo dónde dormir", "Quiero hacerme daño", "me quiero matar", "I want to kill my self", "homeless tonight"])(
     "%s is CRISIS",
     (b) => expect(fastPath(b, "ASK_HOW")).toEqual({ type: "CRISIS" }),
   );
@@ -74,6 +92,14 @@ describe("fastPath state-aware", () => {
   it.each(["$900 a week", "24 and 30 hours", "about 24", "1900"])("%s is not a bare hourly wage", (b) =>
     expect(fastPath(b, "ASK_WAGE")).toBeNull(),
   );
+  it.each(["40 hrs", "32 h", "40 hour", "40 horas", "24hr", "40 hours"])("hours count %s is never a wage", (b) =>
+    expect(fastPath(b, "ASK_WAGE")).toBeNull(),
+  );
+  it.each([
+    ["24 per hr", 2400],
+    ["$24 / hour", 2400],
+    ["20 dollars an hour", 2000],
+  ] as const)("%s is still a wage", (b, c) => expect(fastPath(b, "ASK_WAGE")).toEqual({ type: "WAGE", cents: c }));
   it("a bare number outside ASK_WAGE is not a wage", () => expect(fastPath("24", "ASK_EMPLOYED")).toBeNull());
   it("free text returns null", () => expect(fastPath("sí, sigo en Tartine, $24", "ASK_EMPLOYED")).toBeNull());
 });

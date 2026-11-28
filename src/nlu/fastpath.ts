@@ -3,6 +3,7 @@
  * "BAJA" alone = opt out, but "me dieron de baja" = "I was let go" and must reach the LLM.
  * STOP set: STOP, STOPALL, UNSUBSCRIBE, CANCEL, END, QUIT, ALTO, BAJA, PARAR, CANCELAR.
  * START set (re-subscribe): START, UNSTOP, EMPEZAR, VOLVER. HELP set: HELP, INFO, AYUDA.
+ * Keywords match when ANY single line is exactly the keyword (merged bubbles: "ok\nSTOP").
  * Crisis phrases are the one SUBSTRING check (any state, after the whole-message keywords).
  * "1/2/3" and sí/no are only meaningful in the state that asked for them (state-aware).
  * See docs/design.md §6.
@@ -17,6 +18,9 @@ const HELP = new Set(["help", "info", "ayuda"]);
 const CRISIS = [
   "hurt myself",
   "kill myself",
+  "kill my self",
+  "homeless tonight",
+  "me quiero matar",
   "suicid",
   "end my life",
   "want to die",
@@ -40,9 +44,11 @@ const NO = new Set(["no", "nope", "n", "2"]);
 /**
  * A bare hourly number: "24", "$24", "24/hr", "$24.50 la hora", "22 an hour", "18 por hora".
  * At most 3 integer digits, so "1900" (biweekly pay read as a number) never matches.
+ * A unit word needs "/" or a rate word ("an", "per", "la", "por"...) before it: a bare
+ * "40 hrs" / "32 h" / "40 horas" is an HOURS count and must never become a wage.
  */
 const WAGE_RE =
-  /^\$?\s*(\d{1,3}(?:[.,]\d{1,2})?)(?:\s*(?:dollars?|dolares|dlls?|bucks))?(?:\s*(?:\/\s*|(?:an?|per|each|la|por|cada|x)\s+)?(?:h|hr|hrs|hour|hora)|\s*hourly)?$/;
+  /^\$?\s*(\d{1,3}(?:[.,]\d{1,2})?)(?:\s*(?:dollars?|dolares|dlls?|bucks))?(?:\s*\/\s*(?:h|hr|hour|hora)|\s+(?:an?|per|each|la|por|cada|x)\s+(?:h|hr|hour|hora)|\s+hourly)?$/;
 
 /**
  * NFD, strip diacritics, lowercase, trim, collapse spaces, strip leading/trailing
@@ -72,13 +78,17 @@ export function fastPath(body: string, state: State | null): Event | null {
   // Apostrophes dropped for phrase matching only ("who's this" -> "whos this").
   const m = n.replace(/['’]/g, "");
 
-  // 1) Whole-message compliance keywords, any state.
-  if (STOP.has(m)) return { type: "STOP" };
-  if (START.has(m)) return { type: "START" };
-  if (HELP.has(m)) return { type: "HELP" };
+  // 1) STOP: any single line (the debouncer joins bubbles with "\n") is exactly the keyword.
+  //    STOP wins over everything, crisis included.
+  const lines = body.split(/\r\n|\r|\n/).map((l) => normalize(l).replace(/['’]/g, ""));
+  if (lines.some((l) => STOP.has(l))) return { type: "STOP" };
 
-  // 2) Crisis: substring, any state.
+  // 2) Crisis: substring, any state. Beats START/HELP lines ("help\nI want to die" -> CRISIS).
   if (CRISIS.some((c) => m.includes(c))) return { type: "CRISIS" };
+
+  // START / HELP: any single line is exactly the keyword.
+  if (lines.some((l) => START.has(l))) return { type: "START" };
+  if (lines.some((l) => HELP.has(l))) return { type: "HELP" };
 
   // 3) Wrong number: whole message.
   if (WRONG_NUMBER.has(m)) return { type: "WRONG_NUMBER" };
