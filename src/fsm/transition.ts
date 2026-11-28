@@ -40,12 +40,6 @@ export interface TransitionInput {
  */
 type Ctx = ConvCtx & { consentRetries?: number };
 
-/**
- * Templates the FSM may send. `consent_retry` is added to i18n by another task (integration I1);
- * until it lands it is not in `TemplateId`, so it is listed here too. Same union once it lands.
- */
-type FsmTemplate = TemplateId | "consent_retry";
-
 export interface TransitionResult {
   state: State;
   ctx: ConvCtx;
@@ -89,7 +83,7 @@ export function sameEmployer(reported: string | null, current: string | null | u
 // ---------------------------------------------------------------------------------------------
 
 /** Default purpose per template. Complete on purpose: a new TemplateId must pick one (tsc + test). */
-export const PURPOSE: Readonly<Record<FsmTemplate, SendPurpose>> = {
+export const PURPOSE: Readonly<Record<TemplateId, SendPurpose>> = {
   consent_ask: "consent_ask",
   consent_nudge: "consent_ask",
   consent_retry: "consent_ask",
@@ -117,7 +111,7 @@ export const PURPOSE: Readonly<Record<FsmTemplate, SendPurpose>> = {
 };
 
 /** Purpose for a SEND. `from` is the state the event arrived in. */
-function purposeFor(template: FsmTemplate, from: State): SendPurpose {
+function purposeFor(template: TemplateId, from: State): SendPurpose {
   const p = PURPOSE[template];
   // R13: during the consent ask nothing but consent_yes / stop_confirm / compliance is a reply.
   if (from === "ASK_CONSENT" && template !== "consent_yes" && p !== "stop_confirm" && p !== "compliance") return "consent_ask";
@@ -135,9 +129,8 @@ class Step {
   }
 
   /** SEND with key `${template}.${seq}`, then seq += 1. The runner prefixes the conversation. */
-  send(template: FsmTemplate): this {
-    // Cast: only `consent_retry` can be outside TemplateId, and only until its i18n text lands.
-    this.effects.push({ type: "SEND", template: template as TemplateId, key: `${template}.${this.ctx.seq}`, purpose: purposeFor(template, this.input.state) });
+  send(template: TemplateId): this {
+    this.effects.push({ type: "SEND", template, key: `${template}.${this.ctx.seq}`, purpose: purposeFor(template, this.input.state) });
     this.ctx.seq += 1;
     return this;
   }
@@ -543,8 +536,10 @@ const askJob: Row = (s, event) => {
 const askWage: Row = (s, event) => {
   if (s.input.kind !== "checkin") return null;
   if (event.type === "WAGE") {
-    if (inBandCents(event.cents)) s.save({ wageCents: event.cents, payBasis: "hour" });
-    else s.save(flag({}, "wage_out_of_band")).task("review", "normal", BAND_NOTE);
+    // Hours from the same bubble ("22, 30 hrs") are kept either way (T4 fast path).
+    const hours: CheckinPatch = event.hoursPerWeek !== undefined ? { hoursPerWeek: event.hoursPerWeek } : {};
+    if (inBandCents(event.cents)) s.save({ wageCents: event.cents, payBasis: "hour", ...hours });
+    else s.save(flag({ ...hours }, "wage_out_of_band")).task("review", "normal", BAND_NOTE);
     return s.send("ask_how").to("ASK_HOW");
   }
   // No pay in the reply, or LLM down: flag the row, staff follow up, keep going (like "job unclear").

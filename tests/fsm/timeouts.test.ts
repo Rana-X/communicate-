@@ -100,8 +100,22 @@ describe("dueTimeout: mid-flow silence", () => {
     expect(dueTimeout(c, at(82))).toBe("midFlowSilence");
   });
 
-  it("no outbound yet -> nothing due", () => {
-    expect(dueTimeout(conv("inbound", "IDLE", { lastOutAt: null }), at(1000))).toBeNull();
+  it("no outbound and no clock -> nothing due", () => {
+    expect(dueTimeout(conv("inbound", "IDLE", { lastOutAt: null, ctx: { seq: 0 } }), at(1000))).toBeNull();
+  });
+
+  it("C2: every send blocked (lastOutAt null) -> counts from firstAskAt, still closes", () => {
+    for (const state of ["IDLE", "OFFER"] as const) {
+      const c = conv("inbound", state, { lastOutAt: null, ctx: { seq: 1, firstAskAt: T0 } });
+      expect(dueTimeout(c, at(71))).toBeNull();
+      expect(dueTimeout(c, at(72))).toBe("midFlowSilence");
+    }
+  });
+
+  it("C2: inbound conversation waiting on the consent ask runs the consent clock", () => {
+    const c = conv("inbound", "ASK_CONSENT", { ctx: { seq: 1, firstAskAt: T0 } });
+    expect(dueTimeout(c, at(72))).toBe("consentNudge");
+    expect(dueTimeout({ ...c, nudgesSent: 1 }, at(240))).toBe("consentGiveUp");
   });
 });
 

@@ -74,12 +74,12 @@ describe("low confidence / unclear", () => {
     const r = transition(base("checkin", "ASK_EMPLOYED", known), reply({ employed: "yes", employer: "Mission Deli", wage_per_hour: 24, confidence: 0.5 }));
     expect(r.state).toBe("CLOSED");
     expect(r.effects).toEqual([
+      { type: "SAVE_ANSWER", patch: { needsReview: true, reviewReason: "low_confidence" } },
       { type: "SEND", template: "thanks_review", key: "thanks_review.3", purpose: "reply" },
       { type: "TASK", task: "review", priority: "normal", note: "reply unclear (g3m)" },
       { type: "CHECKIN_STATUS", status: "review" },
       { type: "CLOSE", reason: "review" },
     ]);
-    expect(ofType(r.effects, "SAVE_ANSWER")).toEqual([]);
     expect(ofType(r.effects, "NEW_JOB")).toEqual([]);
   });
 
@@ -87,7 +87,8 @@ describe("low confidence / unclear", () => {
     for (const ev of [reply({ employed: "unclear", confidence: 0.95 }), UNPARSED]) {
       const r = transition(base("checkin", "ASK_EMPLOYED", unknown), ev);
       expect(r.state).toBe("CLOSED");
-      expect(r.effects.map((e) => e.type)).toEqual(["SEND", "TASK", "CHECKIN_STATUS", "CLOSE"]);
+      expect(r.effects.map((e) => e.type)).toEqual(["SAVE_ANSWER", "SEND", "TASK", "CHECKIN_STATUS", "CLOSE"]);
+      expect(ofType(r.effects, "SAVE_ANSWER")[0]!.patch).toEqual({ needsReview: true, reviewReason: "unparsed" });
       expect(tasks(r.effects)[0]!.note).toBe("reply unclear (g1m)");
     }
   });
@@ -100,37 +101,41 @@ describe("low confidence / unclear", () => {
 
   it("an unclear reply asking for help keeps the needs_help task, before the send", () => {
     const r = transition(base("checkin", "ASK_EMPLOYED", known), reply({ needs_help: true, confidence: 0.4 }));
-    expect(r.effects.map((e) => (e.type === "TASK" ? e.task : e.type))).toEqual(["needs_help", "SEND", "review", "CHECKIN_STATUS", "CLOSE"]);
+    expect(r.effects.map((e) => (e.type === "TASK" ? e.task : e.type))).toEqual(["SAVE_ANSWER", "needs_help", "SEND", "review", "CHECKIN_STATUS", "CLOSE"]);
   });
 
-  it("ASK_CONSENT UNPARSED or low-confidence REPLY -> thanks (consent_ask purpose, R13) + review", () => {
-    for (const ev of [UNPARSED, reply({ confidence: 0.3 })]) {
-      const r = transition(base("consent", "ASK_CONSENT", { seq: 1, firstAskAt: T0 }), ev);
-      expect(r.state).toBe("CLOSED");
-      expect(r.effects).toEqual([
-        { type: "SEND", template: "thanks_review", key: "thanks_review.1", purpose: "consent_ask" },
-        { type: "TASK", task: "review", priority: "normal", note: "consent reply unclear" },
-        { type: "CLOSE", reason: "review" },
-      ]);
-    }
-  });
-
-  it("a confident non-keyword consent reply ('sure, sounds good') reaches staff, never read as consent (T7-I1)", () => {
+  it("I1: first unclear consent reply -> one consent_retry (consent_ask), stays in ASK_CONSENT", () => {
     for (const ev of [
-      reply({ employed: "yes", confidence: 0.95 }),
+      UNPARSED,
+      reply({ confidence: 0.3 }),
+      reply({ employed: "yes", confidence: 0.95 }), // "sí claro, está bien" via the LLM: never consent
       reply({ intent: "other", confidence: 0.9 }),
       { type: "FREE_TEXT" },
       { type: "WAGE", cents: 2400 },
       { type: "CHOICE", option: 3 },
     ] as Event[]) {
       const r = transition(base("consent", "ASK_CONSENT", { seq: 1, firstAskAt: T0 }), ev);
-      expect(r.state, ev.type).toBe("CLOSED");
+      expect(r.state, ev.type).toBe("ASK_CONSENT");
+      expect(r.effects).toEqual([{ type: "SEND", template: "consent_retry", key: "consent_retry.1", purpose: "consent_ask" }]);
+      expect(r.ctx).toMatchObject({ consentRetries: 1, seq: 2 });
+    }
+  });
+
+  it("I1: second unclear consent reply -> thanks (consent_ask, R13) + review + close", () => {
+    for (const ev of [UNPARSED, reply({ employed: "yes", confidence: 0.95 }), { type: "FREE_TEXT" } as Event]) {
+      const r = transition(base("consent", "ASK_CONSENT", { seq: 2, firstAskAt: T0, consentRetries: 1 } as ConvCtx), ev);
+      expect(r.state).toBe("CLOSED");
       expect(r.effects).toEqual([
-        { type: "SEND", template: "thanks_review", key: "thanks_review.1", purpose: "consent_ask" },
+        { type: "SEND", template: "thanks_review", key: "thanks_review.2", purpose: "consent_ask" },
         { type: "TASK", task: "review", priority: "normal", note: "consent reply unclear" },
         { type: "CLOSE", reason: "review" },
       ]);
     }
+  });
+
+  it("I1: YES after a retry still grants (fast-path affirmative)", () => {
+    const r = transition(base("consent", "ASK_CONSENT", { seq: 2, consentRetries: 1 } as ConvCtx), { type: "YES" });
+    expect(ofType(r.effects, "CONSENT")).toEqual([{ type: "CONSENT", granted: true, source: "text_reply", wording: "consent-ask-v1" }]);
   });
 
   it("ASK_CONSENT never records consent from an unclear reply", () => {
@@ -147,6 +152,21 @@ describe("low confidence / unclear", () => {
         { type: "TASK", task: "review", priority: "normal", note: "wage unclear" },
         { type: "SEND", template: "ask_how", key: "ask_how.3", purpose: "reply" },
       ]);
+    }
+  });
+});
+
+describe("I3: status review always carries the flag", () => {
+  it("every CHECKIN_STATUS review comes with needsReview + reviewReason", () => {
+    const events: Event[] = [UNPARSED, reply({ confidence: 0.2 }), reply({ employed: "unclear" }), reply({ employed: "yes", confidence: 0.5 }), reply({ needs_help: true, confidence: 0.1 })];
+    for (const ctx of [known, unknown]) {
+      for (const ev of events) {
+        const r = transition(base("checkin", "ASK_EMPLOYED", ctx), ev);
+        expect(ofType(r.effects, "CHECKIN_STATUS")).toEqual([{ type: "CHECKIN_STATUS", status: "review" }]);
+        const patch = ofType(r.effects, "SAVE_ANSWER")[0]!.patch;
+        expect(patch.needsReview).toBe(true);
+        expect(patch.reviewReason).toBeTruthy();
+      }
     }
   });
 });
@@ -291,6 +311,24 @@ describe("crisis, media, staff takeover", () => {
   });
 });
 
+describe("ASK_WAGE hours from the fast path", () => {
+  it("WAGE with hoursPerWeek saves the hours next to the wage", () => {
+    const r = transition(base("checkin", "ASK_WAGE", known), { type: "WAGE", cents: 2200, hoursPerWeek: 30 });
+    expect(r.state).toBe("ASK_HOW");
+    expect(ofType(r.effects, "SAVE_ANSWER")[0]!.patch).toEqual({ wageCents: 2200, payBasis: "hour", hoursPerWeek: 30 });
+  });
+
+  it("out-of-band WAGE still keeps the hours; wage goes to review", () => {
+    const r = transition(base("checkin", "ASK_WAGE", known), { type: "WAGE", cents: 1200, hoursPerWeek: 40 });
+    expect(ofType(r.effects, "SAVE_ANSWER")[0]!.patch).toEqual({ hoursPerWeek: 40, needsReview: true, reviewReason: "wage_out_of_band" });
+  });
+
+  it("WAGE without hours saves no hours key", () => {
+    const r = transition(base("checkin", "ASK_WAGE", known), { type: "WAGE", cents: 2400 });
+    expect(ofType(r.effects, "SAVE_ANSWER")[0]!.patch).not.toHaveProperty("hoursPerWeek");
+  });
+});
+
 describe("check-in timeouts", () => {
   it("nudge1 / nudge2 name the employer when known", () => {
     const one = transition(base("checkin", "ASK_EMPLOYED", known, 0), timeout("nudge1"));
@@ -379,6 +417,19 @@ describe("consent timeouts", () => {
     expect(transition(base("consent", "ASK_CONSENT", { seq: 2 }, 1), timeout("consentNudge")).effects).toEqual([]);
   });
 
+  it("I1: after a retry, no consent nudge on top; give-up is a review, never a recorded 'no'", () => {
+    const ctx = { seq: 2, firstAskAt: T0, consentRetries: 1 } as ConvCtx;
+    const nudge = transition(base("consent", "ASK_CONSENT", ctx, 0), timeout("consentNudge"));
+    expect(nudge.effects).toEqual([]);
+    expect(nudge.nudgesSent).toBe(1);
+    const gu = transition(base("consent", "ASK_CONSENT", ctx, 1), timeout("consentGiveUp"));
+    expect(gu.state).toBe("CLOSED");
+    expect(gu.effects).toEqual([
+      { type: "TASK", task: "review", priority: "normal", note: "consent reply unclear" },
+      { type: "CLOSE", reason: "review" },
+    ]);
+  });
+
   it("consent give-up records 'no' so nobody is asked again", () => {
     const r = transition(base("consent", "ASK_CONSENT", { seq: 2 }, 1), timeout("consentGiveUp"));
     expect(r.state).toBe("CLOSED");
@@ -458,6 +509,63 @@ describe("inbound / IDLE (grad texts first)", () => {
       { type: "SEND", template: "help_info", key: "help_info.0", purpose: "compliance" },
       { type: "CLOSE", reason: "done" },
     ]);
+  });
+
+  it("C2: no texts consent on file -> the reply is the consent ask, tasks still open, ASK_CONSENT", () => {
+    const noConsent = { ...base("inbound", "IDLE"), textsConsent: null };
+    const lost = transition(noConsent, reply({ employed: "no", language: "es", confidence: 0.9 }));
+    expect(lost.state).toBe("ASK_CONSENT");
+    expect(lost.effects).toEqual([
+      { type: "TASK", task: "lost_job", priority: "urgent", note: "texted: lost job" },
+      { type: "SEND", template: "consent_ask", key: "consent_ask.0", purpose: "consent_ask" },
+    ]);
+    expect(lost.ctx).toMatchObject({ firstAskAt: T0, seq: 1 });
+
+    for (const ev of [{ type: "YES" }, { type: "FREE_TEXT" }, { type: "CHOICE", option: 3 }, reply({ intent: "wants_intro" }), reply({ intent: "other" })] as Event[]) {
+      const r = transition(noConsent, ev);
+      expect(r.state, ev.type).toBe("ASK_CONSENT");
+      expect(r.effects.filter((x) => x.type !== "TASK")).toEqual([{ type: "SEND", template: "consent_ask", key: "consent_ask.0", purpose: "consent_ask" }]);
+    }
+
+    const unp = transition(noConsent, UNPARSED);
+    expect(unp.state).toBe("ASK_CONSENT");
+    expect(unp.effects.map((x) => (x.type === "SEND" ? x.template : x.type))).toEqual(["TASK", "consent_ask"]);
+  });
+
+  it("C2: consent on file (or unknown) keeps the normal inbound rows", () => {
+    for (const textsConsent of [true, false, undefined]) {
+      const r = transition({ ...base("inbound", "IDLE"), textsConsent }, reply({ intent: "other" }));
+      expect(r.state).toBe("OFFER");
+      expect(sends(r.effects)[0]!.template).toBe("offer_menu");
+    }
+  });
+
+  it("C2: STOP / HELP / crisis texted first are unchanged by the consent route", () => {
+    const noConsent = { ...base("inbound", "IDLE"), textsConsent: null };
+    expect(sends(transition(noConsent, { type: "STOP" }).effects)[0]!.template).toBe("stop_confirm");
+    expect(sends(transition(noConsent, { type: "HELP" }).effects)[0]!.template).toBe("help_info");
+    expect(sends(transition(noConsent, { type: "CRISIS" }).effects)[0]!.template).toBe("crisis");
+  });
+
+  it("C2: the inbound consent ask then runs like a consent conversation", () => {
+    const waiting = base("inbound", "ASK_CONSENT", { seq: 1, firstAskAt: T0 });
+    const yes = transition(waiting, { type: "YES" });
+    expect(yes.state).toBe("CLOSED");
+    expect(ofType(yes.effects, "CONSENT")[0]).toMatchObject({ granted: true });
+    expect(sends(transition(waiting, UNPARSED).effects)[0]!.template).toBe("consent_retry");
+    expect(sends(transition(waiting, timeout("consentNudge")).effects)[0]!.template).toBe("consent_nudge");
+    expect(ofType(transition({ ...waiting, nudgesSent: 1 }, timeout("consentGiveUp")).effects, "CONSENT")[0]).toMatchObject({ granted: false });
+  });
+
+  it("C2: every open inbound conversation gets a clock (firstAskAt) for the silence close", () => {
+    for (const ev of [{ type: "NON_TEXT" }, reply({ intent: "other" }), { type: "YES" }] as Event[]) {
+      const r = transition(base("inbound", "IDLE"), ev);
+      expect(r.state).not.toBe("CLOSED");
+      expect(r.ctx.firstAskAt).toBe(T0);
+    }
+    // An existing clock is never moved.
+    const later = transition({ ...base("inbound", "OFFER", { seq: 1, firstAskAt: "2026-11-01T00:00:00.000Z" }), now: T0 }, { type: "NON_TEXT" });
+    expect(later.ctx.firstAskAt).toBe("2026-11-01T00:00:00.000Z");
   });
 
   it("inbound rows do not fire for a check-in or consent IDLE", () => {

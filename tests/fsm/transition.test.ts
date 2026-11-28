@@ -236,7 +236,8 @@ describe("transition: check-in happy path", () => {
       reply({ employed: "yes", intent: "help" }),
     ]) {
       const r = transition(base("checkin", "ASK_EMPLOYED", known), ev);
-      expect(saves(r.effects)).toEqual([]);
+      // At most the review flag (I3): never an answer value.
+      for (const sv of saves(r.effects)) expect(Object.keys(sv.patch).sort()).toEqual(["needsReview", "reviewReason"]);
       expect(tasks(r.effects).filter((t) => t.task === "lost_job")).toEqual([]);
       expect(r.state).not.toBe("ASK_WAGE");
     }
@@ -563,7 +564,7 @@ describe("transition: staff signals in any state", () => {
       "wrong_number",
     ]);
     expect(tasks(transition(base("checkin", "OFFER"), reply({ employed: "no", confidence: 0.5 })).effects)).toEqual([]);
-    expect(tasks(transition(base("consent", "ASK_CONSENT"), reply({ employed: "no" })).effects).map((t) => t.task)).toEqual(["review"]);
+    expect(tasks(transition(base("consent", "ASK_CONSENT"), reply({ employed: "no" })).effects).filter((t) => t.task === "lost_job")).toEqual([]);
   });
 });
 
