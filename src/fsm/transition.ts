@@ -74,6 +74,7 @@ export function sameEmployer(reported: string | null, current: string | null | u
 export const PURPOSE: Readonly<Record<TemplateId, SendPurpose>> = {
   consent_ask: "consent_ask",
   consent_nudge: "consent_ask",
+  consent_retry: "consent_ask",
   consent_yes: "reply",
   checkin_ask: "checkin",
   checkin_ask_open: "checkin",
