@@ -16,7 +16,9 @@ import type { ReplyExtraction } from "../../src/nlu/schemas.js";
 import { takeDue } from "../../src/sync/outbox.js";
 import { FakeClock } from "../../src/util/clock.js";
 import { T0, testDb } from "../helpers/db.js";
+import { undeliverable } from "../helpers/fakeChannel.js";
 import { makeDeps, makePerson } from "../helpers/fixtures.js";
+import { NoSpaceError } from "../../src/channels/imessage.js";
 
 let db: DatabaseSync;
 let clock: FakeClock;
@@ -413,9 +415,9 @@ describe("sendTemplate (the outbound gate)", () => {
     expect(deps.channel.sent).toHaveLength(1);
   });
 
-  it("a failed send is marked failed and counted; a later success resets the count", async () => {
+  it("an undeliverable send is marked failed and counted; a later success resets the count", async () => {
     const { personId } = makePerson(db);
-    deps.channel.failNext = true;
+    deps.channel.errors.push(undeliverable());
     expect(await sendTemplate(deps, { personId, conversationId: null, template: "help_info", dedupeKey: "k1", purpose: "compliance" })).toBe("failed");
     expect(messageRows()[0]!.status).toBe("failed");
     expect(primaryChannel(db, personId)!.fail_count).toBe(1);
@@ -423,10 +425,10 @@ describe("sendTemplate (the outbound gate)", () => {
     expect(primaryChannel(db, personId)!.fail_count).toBe(0);
   });
 
-  it("two failures in a row: channel inactive, person unreachable, task (design §6a)", async () => {
+  it("two undeliverable failures in a row: channel inactive, person unreachable, task (design §6a)", async () => {
     const { personId } = makePerson(db);
     for (const k of ["k1", "k2"]) {
-      deps.channel.failNext = true;
+      deps.channel.errors.push(undeliverable());
       await sendTemplate(deps, { personId, conversationId: null, template: "help_info", dedupeKey: k, purpose: "compliance" });
     }
     expect(primaryChannel(db, personId)).toBeUndefined();
@@ -615,6 +617,115 @@ describe("W3 review fixes", () => {
     const tasks = listTasks(db).filter((x) => x.type === "needs_help");
     expect(tasks).toEqual([expect.objectContaining({ id: t.id, priority: "urgent", note: "crisis words" })]);
     expect(takeDue(db, "task_sink", T0, 10)).toContainEqual(expect.objectContaining({ row_id: t.id, urgent: 1 }));
+  });
+});
+
+describe("integration review 1 fixes", () => {
+  const ask = (personId: number, k = "k1") =>
+    sendTemplate(deps, { personId, conversationId: null, template: "help_info", dedupeKey: k, purpose: "compliance" });
+
+  it("C1: NoSpaceError on the first ask: conversation waits, check-in not sent, never unreachable, key retryable", async () => {
+    const { personId, phone } = makePerson(db);
+    const id = g3m(personId);
+    deps.channel.errors.push(new NoSpaceError(phone));
+    expect(await startCheckin(deps, id)).toBe("started");
+    expect(getActiveConversation(db, personId)).toMatchObject({ kind: "checkin", state: "ASK_EMPLOYED" });
+    expect(getCheckin(db, id)).toMatchObject({ status: "due", sent_at: null });
+    expect(getPerson(db, personId)!.status).toBe("active");
+    expect(primaryChannel(db, personId)!.fail_count).toBe(0);
+    // The nudge later fails the same way: still nothing counted.
+    deps.channel.errors.push(new NoSpaceError(phone));
+    clock.advanceHours(48);
+    await applyTimeout(deps, getActiveConversation(db, personId)!.id, "nudge1");
+    expect(primaryChannel(db, personId)).toMatchObject({ active: 1, fail_count: 0 });
+    expect(getPerson(db, personId)!.status).toBe("active");
+    // The ask's dedupe key was not burned: a retry with the same key goes out.
+    const row = messageRows().find((m) => m.dedupe_key === `checkin:${id}:ask`)!;
+    expect(row.status).toBe("failed");
+    const convId = getActiveConversation(db, personId)!.id;
+    expect(await sendTemplate(deps, { personId, conversationId: convId, template: "checkin_ask", dedupeKey: `checkin:${id}:ask`, purpose: "checkin" })).toBe("sent");
+  });
+
+  it("C1: transient errors never mark the number dead; the failed key is retried", async () => {
+    const { personId } = makePerson(db);
+    for (let i = 0; i < 3; i++) {
+      deps.channel.failNext = true;
+      expect(await ask(personId)).toBe("failed");
+    }
+    expect(primaryChannel(db, personId)).toMatchObject({ active: 1, fail_count: 0 });
+    expect(getPerson(db, personId)!.status).toBe("active");
+    expect(await ask(personId)).toBe("sent"); // same key k1, retaken
+    expect(messageRows().filter((m) => m.dedupe_key === "k1")).toHaveLength(1);
+  });
+
+  it("C1: a transient failure of the first ask undoes the start so the next tick retries", async () => {
+    const { personId } = makePerson(db);
+    const id = g3m(personId);
+    deps.channel.failNext = true;
+    expect(await startCheckin(deps, id)).toBe("blocked");
+    expect(getCheckin(db, id)!.status).toBe("due");
+    expect(getActiveConversation(db, personId)).toBeUndefined();
+  });
+
+  it("C1: two undeliverable errors in ONE step count once (STOP + crisis)", async () => {
+    const { personId, phone } = makePerson(db);
+    deps.channel.errors.push(undeliverable(), undeliverable());
+    await handleInbound(deps, inMsg(phone, "STOP\nI want to die"));
+    expect(primaryChannel(db, personId)).toMatchObject({ active: 1, fail_count: 1 });
+    expect(getPerson(db, personId)!.status).toBe("opted_out");
+  });
+
+  it("C3: crisis while a needs_help task is open -> that task is urgent and the alert is queued", async () => {
+    const { personId, phone } = makePerson(db);
+    await startCheckin(deps, g3m(personId));
+    for (const b of ["yes", "$24"]) await handleInbound(deps, inMsg(phone, b));
+    // ASK_HOW: an LLM-free "how's it going" is free text, so open the help task the way ASK_HOW would.
+    db.prepare("INSERT INTO tasks(person_id, type, priority, note, created_at) VALUES (?, 'needs_help', 'normal', 'asked for help', ?)").run(personId, T0);
+    db.exec("DELETE FROM outbox WHERE target = 'task_sink'");
+    await handleInbound(deps, inMsg(phone, "honestly I want to die"));
+    const help = listTasks(db, { type: "needs_help", status: "open" });
+    expect(help).toEqual([expect.objectContaining({ priority: "urgent", note: "crisis words" })]);
+    expect(takeDue(db, "task_sink", T0, 10)).toEqual([expect.objectContaining({ row_id: help[0]!.id, urgent: 1 })]);
+    expect(bodies().at(-1)).toBe(render("crisis", "en", vEn));
+  });
+
+  it("I4: a late answer after no_response is applied to that check-in and saved", async () => {
+    const { personId, phone } = makePerson(db);
+    const id = g3m(personId);
+    await startCheckin(deps, id);
+    clock.advanceHours(312);
+    await applyTimeout(deps, getActiveConversation(db, personId)!.id, "noResponse");
+    expect(getCheckin(db, id)!.status).toBe("no_response");
+    clock.advanceHours(24);
+    expect(await handleInbound(deps, inMsg(phone, "yes"))).toBe("handled");
+    expect(bodies().at(-1)).toBe(render("ask_wage", "en", vEn));
+    expect(getCheckin(db, id)).toMatchObject({ status: "answered", employed: "yes", same_employer: 1 });
+    expect(getActiveConversation(db, personId)).toMatchObject({ kind: "checkin", checkin_id: id, state: "ASK_WAGE" });
+    await handleInbound(deps, inMsg(phone, "$24"));
+    expect(getCheckin(db, id)!.wage_cents).toBe(2400);
+  });
+
+  it("I4: an unclear late reply goes to staff on that check-in (review), never dropped", async () => {
+    const { personId, phone } = makePerson(db);
+    const id = g3m(personId);
+    await startCheckin(deps, id);
+    clock.advanceHours(312);
+    await applyTimeout(deps, getActiveConversation(db, personId)!.id, "noResponse");
+    await handleInbound(deps, inMsg(phone, "sorry been busy, things are complicated"));
+    expect(getCheckin(db, id)!.status).toBe("review");
+    expect(bodies().at(-1)).toBe(render("thanks_review", "en", vEn));
+    expect(listTasks(db)).toContainEqual(expect.objectContaining({ type: "review", checkin_id: id }));
+  });
+
+  it("I4: a stale check-in is not reopened", async () => {
+    const { personId, phone } = makePerson(db);
+    const id = g3m(personId);
+    await startCheckin(deps, id);
+    clock.advanceHours(312);
+    await applyTimeout(deps, getActiveConversation(db, personId)!.id, "noResponse");
+    clock.advanceDays(40); // past g3m's 30-day stale window
+    await handleInbound(deps, inMsg(phone, "yes"));
+    expect(getCheckin(db, id)!.status).toBe("no_response");
   });
 });
 

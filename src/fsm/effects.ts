@@ -27,7 +27,7 @@ import { enqueue } from "../sync/outbox.js";
 import type { TaskType } from "../sync/taskSink.js";
 import type { EngineDeps } from "./engine.js";
 import type { TemplateId } from "../i18n/index.js";
-import { sendTemplate, type SendResult } from "./outbound.js";
+import { sendTemplateDetailed, type SendFailureKind, type SendResult } from "./outbound.js";
 import { TIMEOUTS, type CheckinPatch, type Effect } from "./states.js";
 import type { TransitionResult } from "./transition.js";
 
@@ -61,7 +61,7 @@ export async function runEffects(deps: EngineDeps, conv: ConversationRow, effect
 export interface StepOutcome {
   conv: ConversationRow;
   /** One result per SEND effect, in order. */
-  sends: { template: TemplateId; result: SendResult }[];
+  sends: { template: TemplateId; result: SendResult; failure?: SendFailureKind }[];
 }
 
 /**
@@ -89,20 +89,23 @@ export async function commitStep(
 /** Each SEND through the gate, in order. One throwing send (e.g. render) never drops the rest. */
 async function runSends(deps: EngineDeps, conv: ConversationRow, sends: SendEffect[]): Promise<StepOutcome["sends"]> {
   const out: StepOutcome["sends"] = [];
+  let counted = false; // at most one undeliverable failure counts per step (integration review C1)
   for (const e of sends) {
-    let result: SendResult;
+    let detail: { result: SendResult; failure?: SendFailureKind };
     try {
-      result = await sendTemplate(deps, {
+      detail = await sendTemplateDetailed(deps, {
         personId: conv.person_id,
         conversationId: conv.id,
         template: e.template,
         dedupeKey: dedupeKey(conv, e),
         purpose: e.purpose,
+        countFailure: !counted,
       });
     } catch {
-      result = "failed";
+      detail = { result: "failed", failure: "transient" };
     }
-    out.push({ template: e.template, result });
+    if (detail.failure === "undeliverable") counted = true;
+    out.push({ template: e.template, ...detail });
   }
   return out;
 }

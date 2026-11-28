@@ -19,10 +19,11 @@ import type { TemplateId } from "../i18n/index.js";
 import { fastPath } from "../nlu/fastpath.js";
 import type { LlmSlice, Nlu } from "../nlu/index.js";
 import { enqueue } from "../sync/outbox.js";
-import type { Clock } from "../util/clock.js";
+import { localDate } from "../scheduler/quietHours.js";
+import { addDays, type Clock } from "../util/clock.js";
 import { normalizeUsPhone } from "../util/phone.js";
 import { commitStep, inTransaction } from "./effects.js";
-import type { ConvCtx, Effect, Event, TimeoutKind } from "./states.js";
+import { STALE_AFTER_DAYS, type CheckinMilestone, type ConvCtx, type Effect, type Event, type TimeoutKind } from "./states.js";
 import { transition, type TransitionInput, type TransitionResult } from "./transition.js";
 
 export interface AppConfig {
@@ -158,6 +159,10 @@ async function inboundStep(deps: EngineDeps, personId: number, msg: InboundMessa
     return id;
   };
 
+  // A late answer to a check-in that timed out (no_response) reopens that check-in (integration I4).
+  const late = active || person.status === "opted_out" ? null : lateCheckin(deps, personId, person.tz);
+  const askState = active?.state ?? (late ? ("ASK_EMPLOYED" as const) : null);
+
   let event: Event;
   let crisis = false;
   let llmJson: string | undefined;
@@ -172,16 +177,31 @@ async function inboundStep(deps: EngineDeps, personId: number, msg: InboundMessa
   } else if (msg.nonText) {
     event = { type: "NON_TEXT" };
   } else {
-    const slice: LlmSlice = { lang: person.lang, question: lastQuestion(db, active?.id) };
-    const parsed = await deps.nlu.parse(msg.body, active?.state ?? null, slice);
+    const question = late ? (late.ctx.employerName ? "checkin_ask" : "checkin_ask_open") : lastQuestion(db, active?.id);
+    const slice: LlmSlice = { lang: person.lang, question };
+    const parsed = await deps.nlu.parse(msg.body, askState, slice);
     event = parsed.event;
     llmJson = parsed.llmJson;
     crisis = event.type === "STOP" && crisisBesideStop(msg.body);
   }
 
-  // No open conversation: the text goes through transition from IDLE in a new inbound conversation.
-  const base = active ?? { kind: "inbound" as const, state: "IDLE" as const, ctx_json: JSON.stringify({ seq: 0 }), nudges_sent: 0 };
-  let result = transition(inputFor(base, at), event);
+  // No open conversation: the text goes through transition from IDLE in a new inbound conversation,
+  // or, for a late answer, from ASK_EMPLOYED in a new conversation on the timed-out check-in.
+  const inboundBase = { kind: "inbound" as const, state: "IDLE" as const, ctx_json: JSON.stringify({ seq: 0 }), nudges_sent: 0 };
+  let reopen = late;
+  let result: TransitionResult;
+  if (active) {
+    result = transition(inputFor(active, at), event);
+  } else if (late) {
+    const lateBase = { kind: "checkin" as const, state: "ASK_EMPLOYED" as const, ctx_json: JSON.stringify(late.ctx), nudges_sent: 2 };
+    result = transition(inputFor(lateBase, at), event);
+    if (result.effects.length === 0) {
+      reopen = null; // not an answer to it: handle as a text-first message
+      result = transition(inputFor(inboundBase, at), event);
+    }
+  } else {
+    result = transition(inputFor(inboundBase, at), event);
+  }
   if (crisis) result = withCrisis(result);
   if (!active && result.state === "IDLE" && result.effects.length === 0) {
     // Never ignore, and never leave an idle conversation open (it would block check-ins).
@@ -200,7 +220,9 @@ async function inboundStep(deps: EngineDeps, personId: number, msg: InboundMessa
     () => {
       // Re-check inside the transaction: the step was computed against `active` (W3 review I1).
       if (!sameConversation(getActiveConversation(db, personId), active)) throw new StaleStep();
-      const conv = active ?? openIdle(deps, personId, "inbound", { seq: 0 }, at);
+      const conv =
+        active ??
+        (reopen ? openIdle(deps, personId, "checkin", reopen.ctx, at, reopen.checkinId) : openIdle(deps, personId, "inbound", { seq: 0 }, at));
       const inboundMessageId = store(conv.id);
       if (llmJson !== undefined) setLlmJson(db, inboundMessageId, llmJson);
       return { conv, inboundMessageId };
@@ -254,8 +276,15 @@ export async function startCheckin(deps: EngineDeps, checkinId: number): Promise
     const result = transition({ kind: "checkin", state: "IDLE", ctx, nudgesSent: 0, now: at }, { type: "MILESTONE_DUE", milestone: checkin.milestone });
     const out = await commitStep(deps, () => ({ conv: openIdle(deps, personId, "checkin", ctx, at, checkinId) }), result);
 
-    const ask = out.sends[0]?.result;
-    if (ask === "failed" || ask === "blocked") {
+    const ask = out.sends[0];
+    if (ask?.failure === "no_space") {
+      // The provider needs the person to text first: the conversation waits (their next text
+      // opens the line); the ask's key stays retryable. Not recorded as sent (integration C1).
+      updateCheckin(db, checkinId, { status: "due", sent_at: null });
+      return "started";
+    }
+    if (ask?.result === "failed" || ask?.result === "blocked") {
+      // Transient / undeliverable / gate said no at send time: undo, the next tick retries.
       inTransaction(db, () => {
         closeConversation(db, out.conv.id, "send_failed", at);
         updateCheckin(db, checkinId, { status: "due", sent_at: null });
@@ -332,6 +361,40 @@ export function withPersonLock<T>(db: DatabaseSync, personId: number, fn: () => 
 function sameConversation(a: ConversationRow | undefined, b: ConversationRow | undefined): boolean {
   if (!a || !b) return a === b;
   return a.id === b.id && a.state === b.state && a.ctx_json === b.ctx_json && a.nudges_sent === b.nudges_sent && a.closed_at === b.closed_at;
+}
+
+/**
+ * The person's most recent check-in, if it timed out (`no_response`) and is not stale yet
+ * (STALE_AFTER_DAYS after its due date). Returns the ctx to resume it with: the timed-out
+ * conversation's own ctx (same employer wording), else one built from the context card.
+ */
+function lateCheckin(deps: EngineDeps, personId: number, tz: string): { checkinId: number; ctx: ConvCtx } | null {
+  const { db } = deps;
+  const c = db
+    .prepare(
+      `SELECT id, milestone, status, due_on, sent_at FROM checkins
+       WHERE person_id = ? AND milestone <> 'pulse' AND status IN ('sent', 'answered', 'no_response', 'review')
+       ORDER BY due_on DESC, id DESC LIMIT 1`,
+    )
+    .get(personId) as { id: number; milestone: CheckinMilestone; status: string; due_on: string; sent_at: string | null } | undefined;
+  if (!c || c.status !== "no_response") return null;
+  const now = deps.clock.now();
+  if (localDate(now, tz) > addDays(c.due_on, STALE_AFTER_DAYS[c.milestone])) return null;
+
+  const prev = db.prepare("SELECT ctx_json FROM conversations WHERE checkin_id = ? ORDER BY id DESC LIMIT 1").get(c.id) as
+    | { ctx_json: string }
+    | undefined;
+  let ctx: ConvCtx;
+  if (prev) {
+    const { nonText: _n, ...rest } = parseCtx(prev.ctx_json);
+    ctx = rest;
+  } else {
+    const card = buildContextCard(db, personId, now);
+    ctx = { seq: 0, milestone: c.milestone, employerName: card.job.employer, card: { program: card.program, job: card.job } } as ConvCtx;
+  }
+  ctx.milestone = c.milestone;
+  ctx.firstAskAt ??= c.sent_at ?? now.toISOString();
+  return { checkinId: c.id, ctx };
 }
 
 function inboundExists(db: DatabaseSync, providerId: string): boolean {

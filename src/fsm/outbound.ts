@@ -49,13 +49,45 @@ function convCtx(deps: EngineDeps, conversationId: number | null): Partial<ConvC
   }
 }
 
+/**
+ * Why a channel send threw (integration review C1 ruling):
+ * - `no_space`: the provider refuses bot-initiated texts until the person texts first
+ *   (`NoSpaceError` from channels/imessage.ts). Wait; never counts against the number.
+ * - `undeliverable`: the provider says the number is invalid / unreachable (an error carrying
+ *   `kind: "undeliverable"`). Only this counts; twice in a row marks the channel dead.
+ * - `transient`: anything else (network, timeout, 5xx). Retry later; never counts.
+ * In every case the row is marked `failed`, which keeps its dedupe key retryable (`retakeFailed`).
+ */
+export type SendFailureKind = "no_space" | "undeliverable" | "transient";
+
+export function classifySendError(err: unknown): SendFailureKind {
+  if (err && typeof err === "object") {
+    if ((err as { name?: unknown }).name === "NoSpaceError") return "no_space";
+    if ((err as { kind?: unknown }).kind === "undeliverable") return "undeliverable";
+  }
+  return "transient";
+}
+
+export interface SendDetail {
+  result: SendResult;
+  failure?: SendFailureKind;
+}
+
 export async function sendTemplate(deps: EngineDeps, req: SendRequest): Promise<SendResult> {
+  return (await sendTemplateDetailed(deps, req)).result;
+}
+
+/**
+ * `sendTemplate` plus why a failure happened. `countFailure: false` = an undeliverable error is
+ * not counted again (the effects runner counts at most one per step).
+ */
+export async function sendTemplateDetailed(deps: EngineDeps, req: SendRequest & { countFailure?: boolean }): Promise<SendDetail> {
   const { db, cfg } = deps;
   const gate = canSend(db, req.personId, req.purpose);
-  if (!gate.ok) return "blocked";
+  if (!gate.ok) return { result: "blocked" };
   const channel = primaryChannel(db, req.personId);
   const person = getPerson(db, req.personId);
-  if (!channel || !person) return "blocked";
+  if (!channel || !person) return { result: "blocked" };
 
   const ctx = convCtx(deps, req.conversationId);
   const vars: TemplateVars = {
@@ -78,19 +110,20 @@ export async function sendTemplate(deps: EngineDeps, req: SendRequest): Promise<
       dedupeKey: req.dedupeKey,
       at,
     }) ?? retakeFailed(deps, req, body, at);
-  if (messageId === null) return "duplicate";
+  if (messageId === null) return { result: "duplicate" };
 
   try {
     await deps.channel.send(channel.e164, body);
-  } catch {
+  } catch (err) {
     markOutbound(db, messageId, "failed");
-    recordFailure(deps, req.personId, channel.id, at);
-    return "failed";
+    const failure = classifySendError(err);
+    if (failure === "undeliverable" && req.countFailure !== false) recordFailure(deps, req.personId, channel.id, at);
+    return { result: "failed", failure };
   }
   markOutbound(db, messageId, "sent");
   db.prepare("UPDATE contact_channels SET fail_count = 0 WHERE id = ?").run(channel.id);
   if (req.conversationId !== null) saveConversation(db, req.conversationId, { lastOutAt: at }, at);
-  return "sent";
+  return { result: "sent" };
 }
 
 /**
@@ -108,7 +141,7 @@ function retakeFailed(deps: EngineDeps, req: SendRequest, body: string, at: stri
   return row?.id ?? null;
 }
 
-/** fail_count + 1; two in a row -> channel inactive, person unreachable, staff task (design §6a). */
+/** Undeliverable: fail_count + 1; two in a row -> channel inactive, person unreachable, staff task (design §6a). */
 function recordFailure(deps: EngineDeps, personId: number, channelId: number, at: string): void {
   const { db } = deps;
   db.prepare("UPDATE contact_channels SET fail_count = fail_count + 1 WHERE id = ?").run(channelId);
