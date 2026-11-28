@@ -158,6 +158,12 @@ export function fastPath(body: string, state: State | null): Event | null {
   }
   if (state === "OFFER" || state === "IDLE" || state === null) {
     if (m === "1" || m === "2" || m === "3") return { type: "CHOICE", option: Number(m) as 1 | 2 | 3 };
+    if (state === "OFFER") {
+      // The menu is written in plain words, so match plain-word picks too.
+      if (/\b(jobs?|openings?|opportunit|positions?|hiring|trabajos?|ofertas?|vacantes?)\b/.test(m)) return { type: "CHOICE", option: 2 };
+      if (/\b(pay|earn|earning|earnings|making|salar|wages?|ganan|sueldo|pagan)\b/.test(m)) return { type: "CHOICE", option: 1 };
+      if (/\b(connect|meet|intro|another grad|other grads?|egresad|conocer)\b/.test(m)) return { type: "CHOICE", option: 3 };
+    }
   }
   return null;
 }
