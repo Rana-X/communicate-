@@ -129,11 +129,14 @@ function applyRecords(deps: EngineDeps, conv: ConversationRow, effects: Effect[]
         break;
       case "CHECKIN_STATUS":
         if (conv.checkin_id !== null) {
+          // First answer for this check-in -> staff send the gift card (the bot never touches money).
+          const firstAnswer = e.status === "answered" && !getCheckin(db, conv.checkin_id)?.answered_at;
           const row: CheckinPatchRow = { status: e.status };
           if (e.status === "sent") row.sent_at = at;
           if (e.status === "answered") row.answered_at = at;
           updateCheckin(db, conv.checkin_id, row);
           enqueue(db, "airtable", "checkins", conv.checkin_id);
+          if (firstAnswer) task(deps, conv, "gift_card", "low", "check-in answered", at);
         }
         break;
       case "TASK":

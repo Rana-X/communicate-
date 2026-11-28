@@ -6,6 +6,7 @@
  * Per model: up to 2 attempts (a throw such as NoObjectGeneratedError, or a zod failure, uses
  * one). Then the next fallback model. Then `{ ok: false, reason: "failed" }`, so the FSM re-asks
  * or opens a review task. Every attempt counts against LLM_DAILY_CALL_BUDGET (UTC day).
+ * 401/403 stops at once (bad key); 429 skips to the next model.
  *
  * Free models only: any model id not ending in ":free" is refused, and OpenRouter routing is
  * pinned to a zero max price with no provider fallbacks, so a paid route is never used.
@@ -17,6 +18,7 @@ import { generateText, Output } from "ai";
 import { getState, incrCounter } from "../db/repos/syncState.js";
 import type { Clock } from "../util/clock.js";
 import type { ExtractFn, ExtractResult, LlmSlice } from "./index.js";
+import { redact } from "./redact.js";
 import { ReplyExtraction } from "./schemas.js";
 
 /** The model's own confidence is never trusted above this. */
@@ -24,6 +26,23 @@ export const LLM_CONFIDENCE_CAP = 0.9;
 
 const ATTEMPTS_PER_MODEL = 2;
 const CALL_TIMEOUT_MS = 15_000;
+/** No new attempt starts after this much time on one message, so a slow LLM cannot stall the queue long. */
+export const LLM_TOTAL_TIME_BUDGET_MS = 25_000;
+
+/**
+ * Design §13 vs the user's free-models-only rule (controller ruling on review T10-I1):
+ * free OpenRouter routes may log or train on prompts. Prompts carry redacted reply text only,
+ * but until Farming Hope approves, run the LLM on fake data only. Logged once at startup.
+ */
+export const LLM_PRIVACY_NOTICE = "free LLM routes may log prompts — fake data only until Farming Hope approves";
+
+/** Sanitized attempt failure for operators: never the error message (it may echo the reply). */
+export interface AttemptError {
+  model: string;
+  /** `err.name` for a throw (e.g. "AI_APICallError"), or "schema" for a zod failure. */
+  kind: string;
+  status?: number;
+}
 
 /** Raw object from the model (validated by the caller). */
 export type ModelCall = (modelId: string, text: string) => Promise<unknown>;
@@ -57,17 +76,24 @@ export function assertFreeModel(modelId: string): void {
   }
 }
 
-/** The ONLY text the model sees: language, question asked, and the redacted reply. */
+/**
+ * The ONLY text the model sees: language, question asked, and the redacted reply.
+ * `createNlu` already redacts; `redact` is idempotent, so it runs again here as a second lock.
+ */
 export function buildPrompt(redactedBody: string, slice?: LlmSlice): string {
   const lines: string[] = [];
   if (slice) lines.push(`Language: ${slice.lang}`);
   if (slice?.question) lines.push(`Question asked: ${slice.question}`);
-  lines.push(`Reply: ${redactedBody}`);
+  lines.push(`Reply: ${redact(redactedBody)}`);
   return lines.join("\n");
 }
 
-/** Real model call. `fetch` is injectable for tests only. */
-export function openRouterModelCall(apiKey: string, opts: { fetch?: typeof fetch } = {}): ModelCall {
+/** Real model call. Logs LLM_PRIVACY_NOTICE once. `fetch` and `log` are injectable for tests. */
+export function openRouterModelCall(
+  apiKey: string,
+  opts: { fetch?: typeof fetch; log?: (line: string) => void } = {},
+): ModelCall {
+  (opts.log ?? console.warn)(`[llm] ${LLM_PRIVACY_NOTICE}`);
   const openrouter = createOpenRouter({ apiKey, ...(opts.fetch ? { fetch: opts.fetch } : {}) });
   return async (modelId, text) => {
     assertFreeModel(modelId);
@@ -89,28 +115,41 @@ export function makeLlmExtract(o: {
   db: DatabaseSync;
   clock: Clock;
   dailyBudget: number;
+  /** Sanitized per-attempt failures (model, error name, HTTP status). Never the message. */
+  onAttemptError?: (info: AttemptError) => void;
 }): ExtractFn {
-  const { call, db, clock, dailyBudget } = o;
+  const { call, db, clock, dailyBudget, onAttemptError } = o;
   const models = [...o.models];
   if (models.length === 0) throw new Error("makeLlmExtract: at least one model is required");
   models.forEach(assertFreeModel);
 
   return async (redactedBody, slice): Promise<ExtractResult> => {
     const text = buildPrompt(redactedBody, slice);
+    const startMs = clock.now().getTime();
     for (const model of models) {
       for (let attempt = 0; attempt < ATTEMPTS_PER_MODEL; attempt++) {
+        if (clock.now().getTime() - startMs >= LLM_TOTAL_TIME_BUDGET_MS) return { ok: false, reason: "failed" };
         const key = `llm_calls:${clock.now().toISOString().slice(0, 10)}`;
-        if (Number(getState(db, key) ?? 0) >= dailyBudget) return { ok: false, reason: "budget" };
+        const used = Number(getState(db, key) ?? 0);
+        // A corrupt counter (NaN) fails closed.
+        if (!Number.isFinite(used) || used >= dailyBudget) return { ok: false, reason: "budget" };
         incrCounter(db, key);
 
         let raw: unknown;
         try {
           raw = await call(model, text);
-        } catch {
-          continue; // never log the error: it may echo the reply text
+        } catch (err) {
+          const status = httpStatus(err);
+          onAttemptError?.({ model, kind: errorName(err), ...(status !== undefined ? { status } : {}) });
+          if (status === 401 || status === 403) return { ok: false, reason: "failed" }; // bad key: no model will work
+          if (status === 429) break; // rate limited: do not burn a retry on this model
+          continue;
         }
         const parsed = ReplyExtraction.safeParse(raw);
-        if (!parsed.success) continue;
+        if (!parsed.success) {
+          onAttemptError?.({ model, kind: "schema" });
+          continue;
+        }
 
         const extraction = { ...parsed.data, confidence: Math.min(parsed.data.confidence, LLM_CONFIDENCE_CAP) };
         return { ok: true, extraction, json: JSON.stringify(extraction) };
@@ -118,4 +157,13 @@ export function makeLlmExtract(o: {
     }
     return { ok: false, reason: "failed" };
   };
+}
+
+function httpStatus(err: unknown): number | undefined {
+  const s = (err as { statusCode?: unknown } | null)?.statusCode;
+  return typeof s === "number" ? s : undefined;
+}
+
+function errorName(err: unknown): string {
+  return err instanceof Error ? err.name : typeof err;
 }

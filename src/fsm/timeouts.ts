@@ -32,7 +32,8 @@ function hoursSince(since: string | null | undefined, now: Date): number {
   return (now.getTime() - Date.parse(since)) / HOUR_MS;
 }
 
-const MID_FLOW: ReadonlySet<State> = new Set<State>(["ASK_JOB", "ASK_WAGE", "ASK_HOW", "OFFER"]);
+/** States closed by midFlowSilence (plus inbound IDLE). Shared with transition.ts timeoutRow. */
+export const MID_FLOW_STATES: ReadonlySet<State> = new Set<State>(["ASK_JOB", "ASK_WAGE", "ASK_HOW", "OFFER"]);
 
 export function dueTimeout(c: TimeoutSubject, now: Date): TimeoutKind | null {
   if (c.state === "ASK_EMPLOYED" && c.kind === "checkin") {
@@ -48,7 +49,7 @@ export function dueTimeout(c: TimeoutSubject, now: Date): TimeoutKind | null {
     if (h >= TIMEOUTS.consentNudge && c.nudgesSent < 1) return "consentNudge";
     return null;
   }
-  if (MID_FLOW.has(c.state) || (c.state === "IDLE" && c.kind === "inbound")) {
+  if (MID_FLOW_STATES.has(c.state) || (c.state === "IDLE" && c.kind === "inbound")) {
     return hoursSince(c.lastOutAt, now) >= TIMEOUTS.midFlowSilence ? "midFlowSilence" : null;
   }
   return null;
