@@ -11,6 +11,7 @@
  * overwrite, by field id. `typecast` is off except the one fenced use for `open_select` fields
  * (docs/data-layer.md §1).
  */
+import { createHash } from "node:crypto";
 import type { CheckinMilestone } from "../fsm/states.js";
 
 export type AirtableFieldType =
@@ -372,7 +373,7 @@ export const BOT_CHECKINS = {
 export const BOT_TASKS_TABLE = "Bot· Tasks";
 
 // ---------------------------------------------------------------------------------------------
-// Guards. Implemented in plan Task 13; signatures are fixed here.
+// Guards (plan Task 13). Signatures are fixed.
 // ---------------------------------------------------------------------------------------------
 
 /** Every field the bot may request from their tables (allow-list). */
@@ -403,23 +404,119 @@ export interface ResolvedFields {
  * `Bot· Check-ins` only has ids once created). A missing field or a changed type pauses that
  * field. Never reads a field outside READ_ALLOWLIST / BOT_CHECKINS.
  * Run at install and 1x/day (drift check); store the result in sync_state.
- * TODO(Task 13): implement.
+ *
+ * - Names are matched inside the field's own table ("Employer Name" exists in two tables).
+ * - A name match never lands on a DENIED_FIELDS id (renaming `Case Notes` to `Cohort` must not
+ *   make it readable): that field is paused as missing.
+ * - Paused fields get no id, so `assertAllowed` rejects them.
+ * - `Bot· Check-ins` absent (not created yet): no `bot.*` ids, nothing paused. Present but a
+ *   field missing: that `bot.<key>` is paused. Bot fields are matched by name only.
+ * - Table ids come back as `ids["table.<apprentices|partners|followups|bot>"]`; they are never
+ *   allowed as field ids.
+ * - `hash` = sha256 of the sorted `id:type` pairs of every resolved field (allow-list + bot).
  */
-export function resolveFieldIds(_schema: SchemaSnapshot): ResolvedFields {
-  throw new Error("resolveFieldIds: not implemented (plan Task 13)");
+export function resolveFieldIds(schema: SchemaSnapshot): ResolvedFields {
+  const ids: Record<string, string> = {};
+  const paused: ResolvedFields["paused"] = [];
+  const pairs: string[] = [];
+  const denied = new Set(DENIED_FIELDS.map((d) => d.id));
+
+  const findTable = (t: { name: string; id?: string }) =>
+    schema.tables.find((x) => t.id !== undefined && x.id === t.id) ??
+    schema.tables.find((x) => x.name === t.name);
+
+  const groups: [keyof typeof THEIR_TABLES, readonly FieldSpec[]][] = [
+    ["apprentices", [...APPRENTICE_FIELDS, ...Object.values(CHECKIN_BLOCKS).flatMap((b) => Object.values(b))]],
+    ["partners", PARTNER_FIELDS],
+    ["followups", FOLLOWUP_FIELDS],
+  ];
+  for (const [tableKey, specs] of groups) {
+    const table = findTable(THEIR_TABLES[tableKey]);
+    if (table) ids[`table.${tableKey}`] = table.id;
+    for (const spec of specs) {
+      const live =
+        table?.fields.find((f) => f.id === spec.id) ??
+        table?.fields.find((f) => f.name === spec.name && !denied.has(f.id));
+      if (!live) {
+        paused.push({ key: spec.key, reason: "missing" });
+      } else if (live.type !== spec.type) {
+        paused.push({ key: spec.key, reason: "type_changed" });
+      } else {
+        ids[spec.key] = live.id;
+        pairs.push(`${live.id}:${live.type}`);
+      }
+    }
+  }
+
+  const bot = findTable({ name: BOT_CHECKINS.table });
+  if (bot) {
+    ids["table.bot"] = bot.id;
+    for (const [key, name] of Object.entries(BOT_CHECKINS.fields)) {
+      const live = bot.fields.find((f) => f.name === name && !denied.has(f.id));
+      if (!live) {
+        paused.push({ key: `bot.${key}`, reason: "missing" });
+      } else {
+        ids[`bot.${key}`] = live.id;
+        pairs.push(`${live.id}:${live.type}`);
+      }
+    }
+  }
+
+  const hash = createHash("sha256").update(pairs.sort().join("\n")).digest("hex");
+  return { ids, paused, hash };
+}
+
+const FIELD_ID = /^fld[A-Za-z0-9]+$/;
+
+/** Field ids the bot may read: resolved READ_ALLOWLIST + every resolved `bot.*` field. */
+function readSet(resolved: ResolvedFields): Set<string> {
+  const out = new Set<string>();
+  for (const spec of READ_ALLOWLIST) {
+    const id = resolved.ids[spec.key];
+    if (id) out.add(id);
+  }
+  for (const key of Object.keys(BOT_CHECKINS.fields)) {
+    const id = resolved.ids[`bot.${key}`];
+    if (id) out.add(id);
+  }
+  return out;
+}
+
+/** Field ids the bot may write: bot-written `bot.*` fields + RW block fields in WRITE_BACK_FIELDS. */
+function writeSet(resolved: ResolvedFields): Set<string> {
+  const out = new Set<string>();
+  const staff = new Set<string>(BOT_CHECKINS.staffFields);
+  for (const key of Object.keys(BOT_CHECKINS.fields)) {
+    if (staff.has(key)) continue;
+    const id = resolved.ids[`bot.${key}`];
+    if (id) out.add(id);
+  }
+  for (const block of Object.values(CHECKIN_BLOCKS)) {
+    for (const f of WRITE_BACK_FIELDS) {
+      const spec = block[f];
+      const id = resolved.ids[spec.key];
+      if (spec.access === "RW" && id) out.add(id);
+    }
+  }
+  return out;
 }
 
 /**
  * Throw unless every id is allowed for `mode`. read: READ_ALLOWLIST + `Bot· Check-ins`.
  * write: `Bot· Check-ins` bot fields + RW block fields in WRITE_BACK_FIELDS. Called on every
  * request's `fields[]` and on every response's field keys; a throw stops the sync and opens a
- * `sync_error` task. Error messages name the field id only, never a value.
- * TODO(Task 13): implement.
+ * `sync_error` task. Error messages name the field id only, never a value; a key that is not a
+ * field id (could be a name or a value) is not echoed at all. DENIED_FIELDS always throw.
  */
 export function assertAllowed(
-  _fieldIds: readonly string[],
-  _mode: "read" | "write",
-  _resolved: ResolvedFields,
+  fieldIds: readonly string[],
+  mode: "read" | "write",
+  resolved: ResolvedFields,
 ): void {
-  throw new Error("assertAllowed: not implemented (plan Task 13)");
+  const allowed = mode === "read" ? readSet(resolved) : writeSet(resolved);
+  const denied = new Set(DENIED_FIELDS.map((d) => d.id));
+  for (const id of fieldIds) {
+    if (!FIELD_ID.test(id)) throw new Error("field not allowed: <not a field id>");
+    if (denied.has(id) || !allowed.has(id)) throw new Error(`field not allowed: ${id}`);
+  }
 }
