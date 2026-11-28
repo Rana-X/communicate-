@@ -77,6 +77,17 @@ describe("templates", () => {
     expect(es.crisis).toMatch(/24 horas/);
   });
 
+  it("consent_retry asks YES/NO and offers STOP, in both languages", () => {
+    expect(en.consent_retry).toMatch(/YES/);
+    expect(en.consent_retry).toMatch(/NO/);
+    expect(en.consent_retry).toMatch(/STOP/);
+    expect(es.consent_retry).toMatch(/SÍ/);
+    expect(es.consent_retry).toMatch(/NO/);
+    expect(es.consent_retry).toMatch(/ALTO/);
+    expect(render("consent_retry", "es", { ...vars, months: "" })).toMatch(/^Perdón Maria/);
+    expect(render("consent_retry", "en", { ...vars, months: "", employer: "" })).toMatch(/^Sorry Maria/);
+  });
+
   it("ES stop confirm offers the Spanish re-subscribe word too", () => {
     expect(es.stop_confirm).toMatch(/VOLVER o START/);
   });
