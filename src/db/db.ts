@@ -10,7 +10,7 @@ const here = dirname(fileURLToPath(import.meta.url));
  * older database would silently keep its old columns. We refuse to open it instead.
  * Before launch: delete the dev database. After launch: write a migration first.
  */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 /** Open the local SQLite database and apply schema.sql (idempotent). */
 export function openDb(path: string): DatabaseSync {

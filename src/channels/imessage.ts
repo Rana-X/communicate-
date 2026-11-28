@@ -1,10 +1,11 @@
 /**
- * iMessage channel via spectrum-ts + @spectrum-ts/imessage-local. Needs macOS, Messages.app
- * signed in to an Apple ID, Full Disk Access (reads chat.db) and Automation permission (sends
- * through osascript). The provider wraps @photon-ai/imessage-kit, which loads the native
- * `better-sqlite3` module under Node: rebuild it whenever the Node version changes.
- * Ignore group chats and from-me rows; persist the chat.db cursor in sync_state so a restart
- * neither replays history nor drops texts that arrived while the bot was down.
- * TODO: implement. See docs/design.md.
+ * iMessage channel via Photon Spectrum cloud (Free plan, shared-pool line).
+ *   Spectrum({ projectId, projectSecret, providers: [imessage.config()] })   from "spectrum-ts" + "spectrum-ts/providers/imessage"
+ *   inbound: for await (const [space, message] of app.messages)
+ *   reply:   space.send(text)
+ * Env: SPECTRUM_PROJECT_ID, SPECTRUM_PROJECT_SECRET. Working example: scripts/spectrum-echo.ts.
+ * Free/Pro: only phones added on the Photon Users page can text; no cold outreach (demo is inbound-first).
+ * Ignore group spaces and outbound echoes. Dedupe inbound by message id (at-least-once delivery).
+ * TODO: implement. See plan Task 11.
  */
 export {};

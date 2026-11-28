@@ -1,7 +1,7 @@
 /**
  * Messaging channel interface. Implementations:
  * - console.ts   local terminal, for building/testing the FSM
- * - imessage.ts  spectrum-ts + @spectrum-ts/imessage-local (macOS, Full Disk Access)
+ * - imessage.ts  Photon Spectrum cloud (spectrum-ts/providers/imessage), Free shared-pool line
  * - sms.stub.ts  Twilio, after A2P 10DLC registration
  */
 export interface InboundMessage {

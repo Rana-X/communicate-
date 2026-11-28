@@ -1,7 +1,10 @@
 # Design: "Boardy for Farming Hope grads"
 
 Status: approved direction, pre-build. Written 2026-11-27. **Hardened after independent
-verification 2026-11-27** (see §17 for what was checked and what changed).
+verification 2026-11-27** (see §17 for what was checked and what changed). **Data layer
+decided 2026-11-27:** where data lives, what the bot reads and writes in Farming Hope's
+Airtable, milestones and consent signals are specified in [data-layer.md](data-layer.md),
+which wins over this file on those points.
 
 ## 1. Problem
 
@@ -16,7 +19,7 @@ incarcerated, unhoused, or in recovery. They place **71% of grads in food jobs w
 - **They say so themselves.** 2025 job posts (Apprentice Program & HR Director, Workforce
   Empowerment Manager) ask someone to build systems to track alumni outcomes.
 - **Root cause:** facts are captured late, by the wrong person, in the wrong channel. Grads
-  change phones. Staff have no time to call 45+ grads every 30/90/180 days.
+  change phones. Staff have no time to call 45+ grads at 1, 3, 6 and 12 months.
 
 One-line pitch: *"Farming Hope places 71% of grads. Nobody knows if they stay. We built
 the thing that finds out — and gives grads a reason to answer."*
@@ -25,8 +28,11 @@ the thing that finds out — and gives grads a reason to answer."*
 
 A bilingual (EN/ES) **texting agent** for alumni, modeled on Boardy (AI superconnector):
 
-1. **Check-ins** at day 30 / 90 / 180 / 365 after placement: still employed? employer? wage?
-   how's it going? need help?
+1. **Check-ins** at 1 / 3 / 6 / 12 months **after graduation** (one track, placed or not):
+   employed? employer + job title? wage + hours? how's it going? need help? Answers end up in
+   Farming Hope's own check-in columns after a staff Approve
+   ([data-layer.md](data-layer.md) §3–§4). Staff already send a gift card per answered
+   check-in; the bot only opens a task for it.
 2. **Gives value back** so grads reply:
    - **Peer intros**, double opt-in, staff-approved.
    - **Job leads** from the ~12 employer partners.
@@ -34,13 +40,15 @@ A bilingual (EN/ES) **texting agent** for alumni, modeled on Boardy (AI supercon
    - **"Lost my job"** → instant staff alert.
 3. **Employer pulse** (monthly): "Still have Maria, José?" (stubbed in v1; needs the grad's
    `employer_contact` consent before it is ever switched on).
-4. **Staff view** in the tools they already use: **data in Airtable** (retention by cohort,
-   at-risk list, funder CSV), **tasks and alerts in monday.com** (§4a).
+4. **Staff view** in the tools they already use: **data in Airtable** (one clean
+   `Bot· Check-ins` table, then their own check-in columns; funder CSV), **tasks and alerts in
+   monday.com** (§4a).
 
 ## 3. Goals / non-goals / anti-goals
 
 **Goals**
-- Retention at 90/180 days and wage after placement, captured without staff phone calls.
+- Employment at 1/3/6/12 months after graduation (incl. HSA "employed within 3 months"),
+  same-employer retention and wage, captured without staff phone calls.
 - Staff never leave the tools they already open every day (Airtable + monday.com).
 - Survives after the volunteers leave (runbook, staff owner, fails loudly).
 
@@ -55,7 +63,10 @@ A bilingual (EN/ES) **texting agent** for alumni, modeled on Boardy (AI supercon
 - Storing it **by proxy**: a case-manager org name (reentry, recovery, shelter) reveals the
   same thing. `case_mgr_org` stays local, optional, and never leaves the Mac.
 - Any intro without staff approval and both sides saying yes.
-- The LLM writing free-form messages to grads, or writing guesses into Airtable.
+- The LLM writing free-form messages to grads, or touching Airtable at all. No LLM holds
+  the Airtable token, sees an Airtable cell, or sees identity.
+- The bot writing into Farming Hope's own columns without a staff Approve, or over a cell
+  staff already filled.
 - Texting anyone who has not said yes to texts.
 - Real client data in the demo, or in any free LLM endpoint.
 
@@ -63,23 +74,26 @@ A bilingual (EN/ES) **texting agent** for alumni, modeled on Boardy (AI supercon
 
 | Decision | Choice | Why |
 |---|---|---|
-| Source of truth | **SQLite on the Mac**; Airtable gets a mirror | Every text needs a transaction; Airtable Free = 1,000 API calls/month. Staff edits can't break our schema. Raw texts stay private. |
-| Airtable sync | Bot-owned tables named `Bot·…`. First load from CSV export. Push 2×/day; incremental pull 1×/day. **Wide** `Bot· Retention` (one row per placement). Budget ≤ 600 calls/month, hard stop at 900. | If the bot dies, reporting still works. Free plan also caps a base at **1,000 records**, so no row-per-check-in table. |
+| Source of truth | **SQLite on the Mac** | Every text needs a transaction; Airtable Free = 1,000 API calls/month. Staff edits can't break our schema. Raw texts stay private. |
+| Airtable sync | **One** bot table, `Bot· Check-ins`: one clean row per check-in, linked to their `Apprentice Dashboard` row. Staff pick **Approve** → bot fills that milestone's block in their own columns: empty cells only, by field id. Reads: allow-listed fields only. First load from CSV export; pull 1×/day, push 2×/day. ~150 calls/month typical, hard stop at 900. Details: [data-layer.md](data-layer.md). | Data ends where staff already report, with a human gate. ~240 records/year fits the Free 1,000-record cap. If the bot dies, their columns keep working as today. |
+| `typecast` | **Off** everywhere. One fenced use: dirty-select fields only, string built by code, after approval ([data-layer.md](data-layer.md) §1). | `typecast` creates new select options and linked records from any string. |
+| Agent layer | Data dictionary (`src/config/airtableMap.ts`) + rules normalizer + templated `Summary` line + context card. | "An agent that reads the data" without a free-running LLM on their base. |
 | Staff tasks + alerts | **monday.com board**, behind a `TaskSink` interface (§4a). Airtable `Bot· Tasks` is the fallback. | Staff notifications, mobile app, 200+ calls/day vs Airtable's 1,000/month. |
-| Messaging (demo + pilot) | **spectrum-ts** + `@spectrum-ts/imessage-local` on a Mac | No 10DLC wait. **Caveat:** this provider wraps `@photon-ai/imessage-kit` v3, whose repo is archived. It works, but nobody will fix it when macOS changes. |
+| Messaging (demo) | **Photon Spectrum cloud**, Free plan: `spectrum-ts` + `spectrum-ts/providers/imessage`, `Spectrum({ projectId, projectSecret, providers: [imessage.config()] })`. Shared-pool line **+1 (628) 264-7656**; only phones added on the Photon Users page (≤ 10) can text it. **Verified 2026-11-27:** inbound "Hi" received and echoed. | No Mac, no Apple ID, no 10DLC wait, $0. **Free/Pro do not allow cold outreach**, so the demo is **inbound-first**: the person texts first (that text is also the consent signal). Whether the bot may text an *added* user first is unverified; Task 11 smoke test checks it. Business plan ($250/line/month) allows outbound to 50 new contacts/day — rejected on cost. Old local option (`@spectrum-ts/imessage-local`, wraps the archived imessage-kit) dropped. |
 | Messaging (production) | **Twilio SMS** (10DLC or verified toll-free), behind the same `Channel` interface | iMessage only reaches iPhones. Many alumni will be on Android. Start registration on day 0; it takes days to weeks. |
 | LLM | OpenRouter via AI SDK 7: **`generateText` + `Output.object`** + zod | `generateObject` is deprecated. Main: `nvidia/nemotron-3.5-super-vl:free` (strict structured outputs). Backups have JSON mode / tools only, so zod + one retry is the real guard. |
 | LLM privacy | Free endpoints for **fake data only**. Real alumni: block "may train" providers in OpenRouter settings, or a paid model (< $1/month at this volume). | Free endpoints may log or train on prompts. |
 | LLM role | **Reads replies only.** Every outbound message is a template. | Safety, predictability, bilingual QA. |
 | Conversation logic | Pure transition function + `state` enum in SQLite | No XState/LangGraph needed. Testable. |
 | Intro matching | Simple rules in v1 (role, wage gap, language) | Embeddings later. |
-| Runtime | Node 24 LTS on the production Mac (`engines >= 22.13`), TypeScript 6, vitest 4, run with `tsx` | `node:sqlite` needs a flag before 22.13. `imessage-local` peer-depends on TS 5/6, so do not move to TS 7 yet. |
+| Runtime | Demo: a laptop. Later: **Azure Container Apps** (one always-on replica: inbound stream + 15-min sweep) with **Turso** (libSQL) replacing the local SQLite file. Node 24 LTS (`engines >= 22.13`), TypeScript 6, vitest 4, `tsx`. | `node:sqlite` needs a flag before 22.13. Never put SQLite on Azure Files (network locking). Vercel rejected: no persistent stream, Hobby cron is daily. |
 
 ### 4a. Where staff tasks live: monday.com
 
 **New fact:** Farming Hope uses monday.com as well as Airtable (programs) and Salesforce
-(donors). We don't know what for. Public job posts and their site say nothing about it.
-Likely: staff to-dos, catering/event ops, kitchen and delivery scheduling, hiring.
+(donors). Their Airtable schema has `Enrolled on Monday.com / Active Pre-Apprentice` and
+`Monday.com Notes/Updates` fields: monday.com is used for the **apprentice program**, which
+supports putting alumni tasks there. Who opens it daily is still open (§15 Q4).
 
 **Decision: tasks and alerts go to one monday.com board. Data stays in Airtable. Not both.**
 
@@ -95,6 +109,9 @@ Likely: staff to-dos, catering/event ops, kitchen and delivery scheduling, hirin
 Why not both: two inboxes means neither is trusted. One place staff act; one place data lives.
 
 How it works:
+- Task types: `lost_job`, `needs_help`, `review`, `intro_approve`, `wrong_number`,
+  `sync_error`, `system`, **`gift_card`** (after an answered check-in; the bot never writes
+  gift-card fields or handles money).
 - Local `tasks` row is the truth. `TaskSink.push()` creates a monday item; `notify()` pings
   the on-call staff; `pullUpdates()` polls status every 15 min, 8am–7pm PT.
 - **Polling, not webhooks.** monday webhooks need a public URL that answers a challenge.
@@ -113,76 +130,89 @@ urgent alerts. Nothing else changes.
 
 ## 5. Data model (SQLite)
 
-Sync legend: **P** = pushed to Airtable, **L** = pulled from Airtable, **T** = task sink,
-**local** = never leaves the Mac.
+Schema v3 (`src/db/schema.sql`, `SCHEMA_VERSION = 3`). What is read from and written to
+Airtable, field by field: [data-layer.md](data-layer.md) §3 and §5.
+
+Sync legend: **P** = pushed to `Bot· Check-ins`, **L** = pulled from Airtable (allow-listed
+fields only), **W** = written back to their check-in block after staff Approve, **T** = task
+sink, **local** = never leaves the Mac.
 
 | Table | Key fields | Sync |
 |---|---|---|
-| `people` | id, airtable_id, first_name, lang, **tz**, cohort_id, status (active/paused/opted_out/**unreachable/erased**), case_mgr_org (local, optional) | L new alumni; P status |
-| `contact_channels` | person_id, kind, e164, is_primary, **active**, fail_count — old numbers are deactivated, never overwritten | local |
-| `consent_events` | person_id, type (texts/intro/wage_stats/**employer_contact**), granted, source, **wording**, message_id, at — **append-only** | local; P current flag only |
+| `people` | id, airtable_id, first_name, lang, **lang_supported**, **tz**, cohort_id, **graduated_on**, **program_status**, status (active/paused/opted_out/unreachable/**do_not_contact**/erased), case_mgr_org (local, optional) | L |
+| `contact_channels` | person_id, kind, e164, is_primary, **active**, fail_count — old numbers are deactivated, never overwritten | L (phone), else local |
+| `consent_events` | person_id, type (texts/intro/wage_stats/employer_contact/**outreach**/**funder_share**), granted, source (incl. `airtable_dnc`, `followup_form`, `hsa_waiver`), **wording**, message_id, at — **append-only** | L (the three Airtable signals, §13); else local |
 | `cohorts` | id, name, graduated_on | L |
-| `employers` | id, name, pulse_contact_e164 | L |
-| `job_leads` | employer_id, role, wage_cents, lang, active, **expires_on** | L |
-| `placements` | person_id, employer_id, **employer_text**, role, started_on, ended_on, end_reason, wage_cents, wage_source, **source** — **one open placement per person** | L from their table; P bot-found job changes to `Bot· Placements` |
-| `checkins` | person_id, placement_id, milestone (d30/d90/d180/d365, **g30/g60/g90**, pulse), **due_on**, status, **skip_reason**, employed, **same_employer**, wage_cents, needs_help, confidence, **staff_employed, staff_wage_cents** | P as columns of `Bot· Retention`; L the two `Staff:` columns |
-| `conversations` | person_id, **kind**, **checkin_id / intro_id**, state, ctx_json, **nudges_sent, last_out_at**, expires_at, **close_reason** — one active per person | local |
+| `employers` | id, name, **partnership_level**, **leads_ok**, pulse_contact_e164 | L |
+| `job_leads` | employer_id, role, wage_cents, lang, active, **expires_on** | local (later) |
+| `placements` | job history: person_id, employer_id, employer_text, role, started_on (nullable), ended_on, end_reason, wage_cents, source (airtable/checkin/staff/**legacy**) — one open per person. **Does not drive the schedule.** | local |
+| `checkins` | person_id, milestone (**g1m/g3m/g6m/g1y**, pulse), due_on, status, skip_reason, employed, same_employer, employer_id, employer_text, **job_title, wage_cents, pay_basis, pay_amount_cents, hours_per_week, ft_pt, job_started_on**, needs_help, confidence, **needs_review, review_reasons**, source (incl. `legacy`), staff_employed, staff_wage_cents, **staff_decision, writeback_status, written_back_at, airtable_id** — one per (person, milestone) | **P** one row each; L `Staff:` columns + Decision; **W** approved rows |
+| `conversations` | person_id, **kind**, **checkin_id / intro_id**, state, ctx_json (context-card slice used), **nudges_sent, last_out_at**, expires_at, **close_reason** — one active per person | local |
 | `messages` | conversation_id, direction, body, **template_id**, llm_json, provider_id UNIQUE (inbound), **dedupe_key UNIQUE (outbound)**, status — body purged after 12 months | local |
-| `intros` | requester_id, target_id, reason, state, staff_approved, **close_reason** (internal) | P counts only; approval via task |
-| `tasks` | person_id, **checkin_id, intro_id**, type (lost_job/needs_help/review/intro_approve/**wrong_number**/sync_error/**system**), priority, status, **resolution, sink, external_id** | **T** |
-| `outbox`, `sync_state` | queue (`target` = airtable or task_sink), cursors, API call counters | local |
+| `intros` | requester_id, target_id, reason, state, staff_approved, **close_reason** (internal) | approval via task |
+| `tasks` | person_id, checkin_id, intro_id, type (lost_job/needs_help/review/intro_approve/wrong_number/sync_error/system/**gift_card**), priority, status, resolution, sink, external_id | **T** |
+| `outbox`, `sync_state` | queue (`target` = airtable or task_sink), cursors, API call counters, pinned field ids, schema hash | local |
 
-**Never stored:** parole or legal status. **Never synced:** phone numbers, raw texts, case-manager org.
+**Never stored:** parole or legal status; full name (first word only); raw text of their
+Airtable cells. **Never synced:** phone numbers, raw texts, case-manager org, help details.
 
 Rules that the schema now enforces:
-- One active conversation per person. One open placement per person. One open intro per
-  requester. A target is asked about one intro at a time. One open task per person per type.
+- One active conversation per person. One open placement per person. One check-in per person
+  per milestone. One open intro per requester. A target is asked about one intro at a time.
+  One open task per person per type.
 - A number belongs to one active person. Outbound messages carry a `dedupe_key`
   (`checkin:42:nudge1`) written **before** sending, so a crash never double-texts.
 - `db.ts` refuses to open a database with a different `SCHEMA_VERSION`.
 
-**Time.** Timestamps are UTC. Milestone dates are local calendar dates. The send window is
-checked in the person's `tz` (default `America/Los_Angeles`).
+**Time.** Timestamps are UTC. Milestone dates are local calendar dates: `End Date` + 1 / 3 /
+6 / 12 calendar months, clamped (Jan 31 + 1 month = Feb 28). The send window is checked in
+the person's `tz` (default `America/Los_Angeles`).
 
 **Who wins when staff and bot disagree.** No last-write-wins anywhere.
-- Identity fields (name, phone, cohort, language): Airtable wins. Bot only reads.
-- Check-in facts: the bot writes its columns; staff correct in `Staff: Employed` /
-  `Staff: Wage`. Reports use the staff value when present.
-- Placements: their table wins. A job change the bot learns by text becomes a new local
-  placement (`source = checkin`) shown in `Bot· Placements` for staff to confirm.
+- Identity and consent signals (name, phone, cohort, language, `End Date`, `Do Not Contact`):
+  their Airtable wins. Bot only reads.
+- Check-in facts: the bot writes `Bot· Check-ins`; staff correct in `Staff: Employed` /
+  `Staff: Wage` there. The `Staff:` value wins in reports and in the write-back.
+- Their check-in columns: theirs. The bot writes a cell only after a staff Decision, only if it
+  is empty (or staff chose "Approve + overwrite"); a different value is a `conflict`, nothing
+  written. Before sending a check-in, a filled `Employed…?` cell means staff did it by hand →
+  `skipped (staff_done)`.
 
 **Metric definitions** live in one place (`dashboard/metrics.ts`) and must match the HSA
-report (§15 Q5). Two anchors exist and are both stored: days since **placement start**
-(retention, d30–d365) and days since **cohort graduation** (placed within 90 days, g30–g90).
-"Employed" (any job) and "retained" (`same_employer = 1`) are different numbers.
+report (§15 Q5). One anchor: **graduation** (`End Date`). Per cohort × milestone: employed at
+the milestone; **employed within 3 months** = yes at g1m or g3m, or a job start ≤ graduation
++ 3 months; same employer as the last check-in. Two denominators: all graduates, and graduates
+reached. "Unclear" statuses (student, retired, on-call…) are listed apart until FH defines
+them ([data-layer.md](data-layer.md) §4, §11 Q8).
 
-**Assumptions about their Airtable** (validate on site): one alumni table with name, phone,
-cohort; maybe language and first employer. Placement dates and wages are spotty. Free or
-nonprofit plan (nonprofit = 50% off Team, not free). If Free and their base is past ~500
-records, put the `Bot·` tables in a second base. All field mapping lives in
+**Their Airtable (facts, from the schema, 2026-11-27):** 5 tables — `Apprentice Dashboard`
+(122 fields, incl. four check-in column blocks), `Demographic`, `Employment Partnerships`,
+`Employment Follow-ups`, `Narrative Reports`. The bot reads allow-listed fields of three of
+them and never reads `Demographic` or `Narrative Reports`. Plan and record count still unknown:
+design for Free (1,000 records, 1,000 calls/month). All field mapping lives in
 `src/config/airtableMap.ts`.
 
-**Airtable call budget (Free plan, 1,000/month per workspace):**
-
-| Job | Calls | Per month |
-|---|---|---|
-| Pull, 1×/day, 5 tables, only rows modified since last pull | ~5/day | ~150 |
-| Push, 2×/day, 3 tables, 10 records per call | ≤ 6/day, often 0 | ≤ 180 |
-| One-time backfill (~350 placements) | ~35 | — |
-| **Total** | | **~330, ceiling 600** |
-
-Every page and every batch counts. The counter lives in `sync_state`. At 900 the sync stops
-and opens a `sync_error` task. Going over 1,000 on Free blocks the API until the month resets.
+**Airtable call budget (Free plan, 1,000/month per workspace):** ~150 typical, ~230 worst
+case (pulls 1×/day, `Bot· Check-ins` push 2×/day, write-back, daily schema drift check).
+Breakdown: [data-layer.md](data-layer.md) §2. Every page and every batch counts. The counter
+lives in `sync_state`. At 900 the sync stops and opens a `sync_error` task. Going over 1,000 on
+Free blocks the API until the month resets.
 
 ## 6. Conversation flow
 
 ```
+gate (every send): Do Not Contact? → status → language supported? → texts consent → send window
 (no consent on file) ──▶ ASK_CONSENT ── YES/SÍ ──▶ consent row; check-ins may start
                                       ── no / silence ──▶ CLOSED; never texted again
-IDLE ──(check-in due, in send window, consent ok, not stale, no open conversation)──▶ ASK_EMPLOYED
-ASK_EMPLOYED ── yes ──▶ ASK_WAGE ──▶ ASK_HOW ──▶ OFFER
+IDLE ──(g1m/g3m/g6m/g1y due, gate ok, not stale, their cell empty, no open conversation)──▶ ASK_EMPLOYED
+ASK_EMPLOYED  employer known (context card): "still at {employer}?"
+              employer unknown:              "are you working right now?"
+ASK_EMPLOYED ── yes, employer known ──▶ ASK_WAGE
+             ── yes, employer unknown ──▶ ASK_JOB (employer + job title) ──▶ ASK_WAGE
+ASK_WAGE (hourly pay + hours/week) ──▶ ASK_HOW ──▶ OFFER
              ── no  ──▶ urgent task + job leads ──▶ OFFER
              ── confidence < 0.7 / unclear ──▶ thank-you text, CLOSED(review) + review task
+answered check-in ──▶ gift_card task (staff send it) ;  row ──▶ Bot· Check-ins ──▶ staff Approve ──▶ their columns
 OFFER: 1 pay average · 2 job leads · 3 meet an alum
   3 ──▶ intro row created, conversation CLOSED  (intro state lives in `intros`)
 intro: matching ──▶ awaiting_staff ──(approve)──▶ target_asked ──(target yes)──▶
@@ -193,7 +223,7 @@ ANY STATE: STOP / ALTO / BAJA ──▶ OPTED_OUT ;  START ──▶ active ;  H
 
 **Timeouts** (`src/fsm/states.ts` `TIMEOUTS`, hours, the first three are cumulative — verified
 equal to this text): no reply 48h → nudge 1; +4 days (144h) → nudge 2 ("1 sí / 2 no");
-+7 days (312h) → `no_response` (+ task if d90). Mid-flow silence 72h → CLOSED, partial answers
++7 days (312h) → `no_response` (+ task if g3m). Mid-flow silence 72h → CLOSED, partial answers
 kept. Intro consent expires after 7 days. Staff approval expires after 7 days. A nudge that
 falls in quiet hours goes at the next window start.
 
@@ -202,10 +232,15 @@ falls in quiet hours goes at the next window start.
 | Case | Rule |
 |---|---|
 | Two milestones due at once | One conversation per person. Send the **latest** due milestone; mark older ones `skipped (superseded)`. |
-| First import / backfill | Never fire a backlog. Milestones past `STALE_AFTER_DAYS` → `skipped (stale)`. |
+| First import / backfill | Never fire a backlog. Milestones past `STALE_AFTER_DAYS` (g1m 14, g3m 30, g6m 45, g1y 60 days) → `skipped (stale)`. Legacy answers already in their blocks are imported as `source = legacy` check-ins (rules only, never an LLM). |
+| Staff already filled the block | Their `Employed…?` cell for that milestone is set → `skipped (staff_done)`, no text. |
+| `Do Not Contact` checked | `people.status = do_not_contact`: no texts at all, not even the consent ask. Open conversation closed. Unchecked later → back to "no consent on file". |
+| Speaks neither English nor Spanish | `lang_supported = 0`: no bot texts; staff task. Check-ins `skipped (language)`. |
+| Not a graduate / no `End Date` | No check-ins. |
 | Check-in due while an intro ask is open | Check-in waits (stays `due`) until the conversation closes or goes stale. |
-| New job reported | Close old placement (`changed_job`), open new one, skip the old one's pending check-ins. Counts as employed, not retained. |
-| Grad never placed | `g30/g60/g90` check-ins from graduation: "found work yet?" → new placement or `needs_help` task. |
+| New job reported | `same_employer = 0`; job history: close old placement (`changed_job`), open new one. Counts as employed, not retained. Schedule unchanged (graduation-based). |
+| Grad not working yet | Same g1m/g3m/g6m/g1y track: employer unknown → "are you working right now?" → no → `lost_job`-style task + job leads. |
+| Pay not hourly ("$900 a week", salary, gig) | Stored as `pay_amount_cents` + `pay_basis`; hourly wage left empty; review. Never converted by guess. |
 | Grad texts first ("perdí mi trabajo") | Open an `inbound` conversation, run NLU, act (task) or send the menu. Never ignore. |
 | Unknown number texts | No reply. Low-priority `system` task. |
 | Wrong number / "who is this?" | Stop. Channel deactivated, person `unreachable`, `wrong_number` task. |
@@ -220,7 +255,7 @@ falls in quiet hours goes at the next window start.
 | After `connected` | Bot leaves. It cannot dissolve a group text; the consent copy says numbers will be shared. |
 | Three bubbles in a row ("sí" / "en Tartine" / "$24") | Wait 25 s after the last inbound, merge, then parse. |
 | Photo, voice memo, tapback, emoji-only | Template: "can you type it, or call us at …?" Second time → review task. |
-| Wage looks off (< $16 or > $75/h, or "1900 every two weeks") | Never auto-accept. Review task. |
+| Wage looks off (< $16 or > $75/h, or "1900 every two weeks") | Never auto-accept. Review task; `Bot· Check-ins` row shows `Needs review` + reason. |
 | Crisis words (hurt myself, evicted tonight, unsafe) | Static template with staff phone + 988, urgent `needs_help` task. The bot is not monitored 24/7; the text says so. |
 | Staff type in the same thread by hand | Bot closes the conversation (`staff_takeover`) and stays quiet. |
 | Send fails / "Not Delivered" | `fail_count`+1. Two in a row → channel inactive, `unreachable`, task. |
@@ -237,7 +272,10 @@ conversations, jittered. Best hour for kitchen workers is an open question (§15
 {
   "employed": "yes | no | unclear",
   "employer": "Tartine",
+  "job_title": "line cook",
   "wage_per_hour": 24,
+  "pay_basis": "hour | day | week | month | year | gig | unknown",
+  "hours_per_week": 32,
   "language": "es",
   "needs_help": false,
   "intent": "answer | stop | help | wants_raise | wants_intro | wrong_number | other",
@@ -249,8 +287,11 @@ Rules:
 - `generateText({ model, output: Output.object({ schema }) })`, read `result.output`.
   Bad or missing object → retry once → next model → `review` task.
 - `unclear` or confidence < 0.7 → human.
-- The prompt holds **only the reply text**, minus phone/email/URL/address patterns. Names
-  inside the reply cannot be reliably removed; the guarantee is that we never add identity.
+- The prompt holds **only the reply text** (minus phone/email/URL/address patterns) + `lang`
+  + which question was asked. Names inside the reply cannot be reliably removed; the guarantee
+  is that we never add identity. No Airtable cell ever enters a prompt.
+- The LLM's values then go through the rules normalizer (`src/data/normalize.ts`); **code**,
+  not the model, matches employers to partners and decides `same_employer`.
 - A whole-message regex fast-path handles STOP/START/HELP words and state-aware "1/2/3"
   before any LLM call.
 - Daily cap `LLM_DAILY_CALL_BUDGET` (free tier = 50 requests/day without credits).
@@ -271,7 +312,8 @@ people with `wage_stats` consent, recomputed monthly at most.
 
 ```
 src/
-  config/      env.ts, airtableMap.ts
+  config/      env.ts, airtableMap.ts (data dictionary + allow-list)
+  data/        normalize.ts (rules), contextCard.ts, summary.ts (templated Summary line)
   db/          schema.sql, db.ts (SCHEMA_VERSION guard), repos/
   channels/    channel.ts (interface), console.ts, imessage.ts, sms.stub.ts
   nlu/         schemas.ts, redact.ts, fastpath.ts, llm.ts
@@ -280,11 +322,11 @@ src/
   scheduler/   tick.ts, milestones.ts, quietHours.ts
   features/    intros.ts, leads.ts, payStats.ts (k>=5), employerPulse.ts
   compliance/  consent.ts
-  sync/        taskSink.ts (interface), monday.ts (tasks), airtable.ts (data + fallback tasks),
-               outbox.ts, pull.ts, csvImport.ts
+  sync/        taskSink.ts (interface), monday.ts (tasks), airtable.ts (Bot· Check-ins push,
+               write-back, fallback tasks), outbox.ts, pull.ts, csvImport.ts
   dashboard/   metrics.ts, server.ts, export.ts
   index.ts
-scripts/       seed.ts (20 fake alumni)
+scripts/       seed.ts (20 fake alumni with graduation dates), legacy-dry-run.ts
 ```
 
 ## 9. 4-hour build order
@@ -294,17 +336,17 @@ scripts/       seed.ts (20 fake alumni)
 | 0:00 | Schema + 20 fake alumni. **Someone starts Twilio 10DLC registration.** | real |
 | 0:30 | FSM + console channel + templates + tests | real |
 | 1:30 | Real iMessage + STOP + consent check before every send | real |
-| 2:15 | LLM extraction + review queue | real |
-| 2:45 | Outbox push to a sandbox Airtable base + tasks to a sandbox monday board | real |
-| 3:15 | Dashboard + funder CSV | real |
+| 2:15 | LLM extraction + rules normalizer + review queue | real |
+| 2:45 | `Bot· Check-ins` push to a sandbox base (built from the sanitized schema) + tasks to a sandbox monday board | real |
+| 3:15 | Metrics + funder CSV; stretch: Approve → write-back into the sandbox g3m block | real / stretch |
 | 3:45 | `tick --now` time-travel demo | real |
 
-Stubbed: SMS, employer-pulse reply parsing, placement pull (CSV import instead), intro
-matching (simple rule), g30–g90 check-ins.
+Stubbed: SMS, employer-pulse reply parsing, incremental pull (CSV import instead), intro
+matching (simple rule), Benefits / PTO / 401K questions.
 
-**Demo:** fast-forward to day 90 → judge's phone buzzes → they reply in Spanish → row lands
-in Airtable → retention % moves → they pick "meet an alum" → staff approves in monday.com →
-intro made.
+**Demo:** fast-forward to the 3-month check-in → judge's phone buzzes → they reply in Spanish
+→ clean row in `Bot· Check-ins` → staff pick Approve → **their own 3-month columns fill in** →
+"employed within 3 months" moves → they pick "meet an alum" → staff approves in monday.com.
 
 ## 10. Riskiest assumptions
 
@@ -318,14 +360,20 @@ Android, consent for the existing ~300, who owns alerts, their Airtable plan, me
 - **One named staff owner** + a one-page EN/ES runbook before we leave.
 - **Fails loudly:** a monday notification when a run or sync breaks, and an **outside**
   heartbeat (`HEARTBEAT_URL`) because a dead Mac cannot report its own death.
-- Read-only on their existing tables; we only write `Bot·` tables and one monday board.
+- On their tables we write **only** the four check-in blocks, only after a staff Approve,
+  empty cells only. Everything else of theirs is read through an allow-list or not at all.
+  We own one Airtable table (`Bot· Check-ins`) and one monday board.
 - Details in §14.
 
 ## 12. Later
 
 Twilio after 10DLC (first, not last) · hosted Photon/Spectrum Cloud (paid, hosted iMessage) ·
-employer pulse parsing · embeddings for matching · gift-card-per-reply incentive · QR consent
-at graduation · WhatsApp · Code Tenderloin config (same core, Google Sheets backend).
+employer pulse parsing · embeddings for matching · QR consent at graduation · WhatsApp ·
+Code Tenderloin config (same core, Google Sheets backend) · Benefits / PTO / 401K questions ·
+Farming Hope converts the dirty select columns to currency/date/number (we bring the dry-run) ·
+option E (separate bot base fed by Airtable Sync, so the token cannot read case notes) ·
+cohort summarizer note for `Narrative Reports` (numbers + templated paragraph first; no LLM
+text in their record before a human-review step).
 
 ## 13. Compliance (practical, not legal advice)
 
@@ -355,6 +403,19 @@ at graduation · WhatsApp · Code Tenderloin config (same core, Google Sheets ba
 **The existing ~300 alumni** did not sign this. First text to each is a consent ask from a
 named staff member (`ASK_CONSENT`). No YES, no check-ins. One nudge, then stop for good.
 
+**Signals already in their Airtable** (conservative reading: **none is consent to automated
+texts**; full mapping in [data-layer.md](data-layer.md) §8):
+
+| Signal | Effect |
+|---|---|
+| `Do Not Contact` checked | `people.status = do_not_contact`; no texts at all, not even the consent ask. Checked first in `canSend()`. The bot never ticks it (STOP only opts out of bot texts). |
+| `HSA Consent Waiver` checked | `funder_share` consent: person-level rows may go in an HSA export. Not consent to text. |
+| Follow-up form "stay connected": Yes | `outreach`: best basis for the one-time consent ask. Still no check-ins until they reply YES. |
+| Follow-up form "stay connected": No | `texts` declined: never sent the consent ask. |
+
+`canSend()` order: `do_not_contact` → status → `lang_supported` → latest `texts` row → send
+window. `outreach` and `funder_share` never allow a send.
+
 ## 14. Survival and operations
 
 **Recommendation: keep SQLite on the Mac.** While the channel is local iMessage, the Mac has
@@ -383,18 +444,19 @@ host, still with SQLite.
 | 1 | **iPhone or Android?** How do you reach alumni today, and what share reply? | iMessage reaches iPhones only. Decides whether Twilio is day-1 work. | Channel |
 | 2 | **Does intake paperwork cover follow-up texts?** Can we add the §13 copy for new cohorts? Okay to send a one-time consent ask to past alumni? | No consent, no texts. | Any real send |
 | 3 | **Who gets a "lost my job" alert, and how fast do they act?** Evenings, weekends? | Sets task owner and what the bot may promise. | Tasks, templates |
-| 4 | **What is monday.com used for, who opens it daily, which plan?** | Confirms or flips the §4a decision. | Task sink |
-| 5 | **Metric definitions.** "Employed within 3 months" from graduation or from placement? Part-time? Any job or same employer? Can we see the last HSA report? | Wrong definition = wrong number to the city. | Dashboard, export |
-| 6 | **Airtable: which plan, how many records, who can create a token?** Screen-share the base, export a CSV. | Free = 1,000 calls and 1,000 records. | Sync |
+| 4 | **Who opens monday.com daily, which plan?** (Partly answered: it is used for the apprentice program.) | Confirms or flips the §4a decision. | Task sink |
+| 5 | **Metric definitions.** (Partly answered: their columns are graduation-based.) Part-time? How do student / retired / on-call count? Can we see the last HSA report? | Wrong definition = wrong number to the city. | Dashboard, export |
+| 6 | **Airtable: which plan, how many records, who can create a token?** (Schema seen: 5 tables.) Okay to add `Bot· Check-ins` + one link field, and to fill check-in columns after a staff Approve? | Free = 1,000 calls and 1,000 records. | Sync, write-back |
 | 7 | **Does the HSA contract (or any funder) set data-privacy or record-retention terms?** | Sets retention and where data may live. | Compliance |
 | 8 | **Intro safety.** Do supervision terms stop some grads contacting each other? Any pairs staff would never introduce? | An intro could harm someone. | Intros |
 | 9 | **Best time of day to text kitchen workers?** | Reply rate. | Scheduler |
 | 10 | **Who is the named owner, and where will the Mac live?** | Survival. | Handoff |
 | 11 | **Whose name signs the texts?** A real staff first name grads know? | Trust and reply rate. | Templates |
 | 12 | **What do you do today when a grad has no job?** | The "no" branch must hand off to something real. | Flow |
-| 13 | **Is case-manager org needed by the bot at all?** | If not, we never import it. | Import |
+| 13 | **Is case-manager org needed by the bot at all?** (Partly answered: the referral-partner fields are on the denial list; not imported.) | If not, we never import it. | Import |
 | 14 | **Track second jobs?** Many cooks hold two. v1 tracks one open placement. | Data model. | Later |
 | 15 | **Okay to ask employers about named grads?** | Employer pulse. | Later |
+| 16 | **Data-layer questions** (official wage column, what the `DATE…` field means, full-time hours, `HSA Consent Waiver` wording, convert dirty selects, gift card amount and mention). | Write map, metrics, consent, templates. | See [data-layer.md](data-layer.md) §11 |
 
 ## 16. Development plan inputs
 
@@ -403,22 +465,23 @@ Ordered. Each epic lists what "done" means. Size: S ≤ 1 day, M 2–4 days, L 1
 | # | Epic | Size | Needs | Done when |
 |---|---|---|---|---|
 | E0 | **Decisions + accounts** | S | Q1–Q6 | Answers written in this doc. Farming Hope–owned Apple ID, Airtable token, monday token, OpenRouter. Twilio registration submitted. |
-| E1 | **Data core** | M | — | Repos for every table. Seed makes 20 fake alumni. Tests prove each schema rule in §5. Erase script works. |
-| E2 | **Consent gate** | S | E1 | One function, `canSend(person, purpose)`, called before every send. Tests: no row = no send; STOP wins; START restores. Intake-CSV import writes consent rows with wording version. |
+| E1 | **Data core** | M | — | Repos for every table (schema v3). Seed makes 20 fake alumni with graduation dates. Tests prove each schema rule in §5. Erase script works. |
+| E2 | **Consent gate** | S | E1 | One function, `canSend(person, purpose)`, called before every send. Order: `do_not_contact` → status → `lang_supported` → texts consent. Tests: no row = no send; STOP wins; START restores; `outreach` / `funder_share` never allow a send. The three Airtable signals map per §13. |
 | E3 | **FSM + templates (console)** | L | E1, E2 | Pure `transition()`. EN + ES templates reviewed by a native speaker. Every row of §6a has a passing test. Timeouts driven by a fake clock. |
-| E4 | **Scheduler** | M | E3 | Milestones generated from placements and graduations. Send window per timezone incl. DST test. Stale and superseded rules. Rate cap. `tick --now` time travel. |
-| E5 | **NLU** | M | E3 | Fast-path with whole-message matching. `generateText` + `Output.object`. A 60-reply EN/ES test set (incl. "me dieron de baja", wages in odd formats) ≥ 90% correct, 0 wrong auto-accepts. Daily cap and fallback chain. |
+| E4 | **Scheduler** | M | E3 | g1m/g3m/g6m/g1y from `End Date` (calendar months, clamped). Send window per timezone incl. DST test. Stale, superseded and `staff_done` rules. Rate cap. `tick --now` time travel. |
+| E5 | **NLU + normalizer** | M | E3 | Fast-path with whole-message matching. `generateText` + `Output.object` (prompt = reply + lang + question). Rules normalizer with table tests; legacy dry-run report (counts + record links, no values). A 60-reply EN/ES test set (incl. "me dieron de baja", wages in odd formats) ≥ 90% correct, 0 wrong auto-accepts. Daily cap and fallback chain. |
 | E6 | **iMessage channel** | M | E3 | Send and receive on the real Mac. Cursor survives restart. Group chats ignored. Debounce. Failed send detected. Staff takeover detected. |
 | E7 | **Task sink (monday)** | M | E1, Q4 | `MondayTaskSink` passes the same contract tests as the console sink. Urgent task reaches a phone in < 2 min. Approve/Reject flows back within one poll. Call counter stops at budget. |
-| E8 | **Airtable sync** | M | E1, Q6 | CSV first load. Incremental pull. Wide `Bot· Retention` push. Staff override columns round-trip. A month simulation stays under 600 calls. Sync stops and alerts at budget. |
-| E9 | **Metrics + funder export** | M | E8, Q5 | Numbers match a hand-computed sheet for the seed data. CSV columns match the HSA report. Small cells suppressed. |
+| E8 | **Airtable sync + write-back** | M | E1, Q6 | Field ids pinned at install; allow-list guard (a test fails if a denied field id is ever requested). CSV first load (allow-listed columns only). Incremental pull. `Bot· Check-ins` push (one row per check-in, `typecast` off). `Staff:` columns + Decision round-trip. Approved rows fill their block: empty cells only, conflicts flagged. A month simulation stays under 300 calls. Sync stops and alerts at budget. |
+| E9 | **Metrics + funder export** | M | E8, Q5 | Graduation-anchored: employed at each milestone, employed within 3 months, same employer, two denominators. Numbers match a hand-computed sheet for the seed data. CSV columns match the HSA report. Small cells suppressed. |
 | E10 | **Value-back features** | M | E3, E7 | Job leads by language. Pay average with the k and employer rules. Intro flow end to end with every close path; no path reveals a decline. |
 | E11 | **Ops hardening** | M | E6 | LaunchAgent, heartbeat, nightly backup + a restore drill, daily digest, runbook in EN/ES, tokens rotated, a staff member restarts it unaided. |
 | E12 | **Pilot** | M | all above, Q2 | One cohort (~15). Two weeks. Track consent rate, reply rate, review rate, spam flags. Go / no-go written down. |
 | E13 | **SMS via Twilio** | M | E0 registration | `sms.ts` passes the channel contract tests. Android alumni reachable. STOP handled both by Twilio and by us. Then decide whether to retire the Mac. |
 
 Critical path: E0 → E1 → E2 → E3 → (E4, E5, E6 in parallel) → E7/E8 → E11 → E12.
-Cut line for the 4-hour event: E1, E3 (happy path), E5, E6, a thin E7 and E8.
+Cut line for the 4-hour event: E1, E3 (happy path), E5, E6, a thin E7 and E8 (push; the
+write-back is the stretch task). Plan: `docs/superpowers/plans/2026-11-27-still-there-event-mvp.md`.
 
 ## 17. Verification log (2026-11-27)
 

@@ -1,5 +1,5 @@
 /**
- * Where staff see and resolve tasks (lost_job, needs_help, review, intro_approve, ...).
+ * Where staff see and resolve tasks (lost_job, needs_help, review, intro_approve, gift_card, ...).
  *
  * The local `tasks` table is the truth. A TaskSink only displays a task and reports back
  * what staff did with it. Swap sinks with TASK_SINK=console|monday|airtable.
@@ -15,7 +15,9 @@ export type TaskType =
   | "intro_approve"
   | "wrong_number"
   | "sync_error"
-  | "system";
+  | "system"
+  /** After an answered check-in: staff send the gift card. The bot never touches money or gift-card fields. */
+  | "gift_card";
 
 export interface TaskOut {
   /** tasks.id — the sink stores it so a retried push is an update, not a duplicate. */

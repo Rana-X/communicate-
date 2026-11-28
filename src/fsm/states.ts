@@ -21,9 +21,19 @@ export const STATES = [
 
 export type State = (typeof STATES)[number];
 
+/**
+ * Check-in milestones, counted from graduation (`End Date` in their Airtable).
+ * One track for everyone, placed or not. See docs/data-layer.md §4.
+ */
+export const CHECKIN_MILESTONES = ["g1m", "g3m", "g6m", "g1y"] as const;
+export type CheckinMilestone = (typeof CHECKIN_MILESTONES)[number];
+
+/** Calendar months after graduation, clamped to month end (Jan 31 + 1 month = Feb 28). */
+export const MILESTONE_MONTHS: Record<CheckinMilestone, number> = { g1m: 1, g3m: 3, g6m: 6, g1y: 12 };
+
 /** Events the FSM reacts to. Inbound text becomes an event via nlu/. */
 export type Event =
-  | { type: "MILESTONE_DUE"; milestone: "d30" | "d90" | "d180" | "d365" | "g30" | "g60" | "g90" }
+  | { type: "MILESTONE_DUE"; milestone: CheckinMilestone }
   | { type: "REPLY"; extraction: import("../nlu/schemas.js").ReplyExtraction }
   | { type: "CHOICE"; option: 1 | 2 | 3 }
   | { type: "STOP" }
@@ -57,9 +67,9 @@ export const TIMEOUTS = {
 
 /**
  * A check-in is only worth sending near its milestone. Past this many days late it is
- * marked `skipped` (stale) instead of sent. Stops a backfill from firing d30+d90+d180 at once.
+ * marked `skipped` (stale) instead of sent. Stops a backfill from firing g1m+g3m+g6m at once.
  */
-export const STALE_AFTER_DAYS = { d30: 21, d90: 30, d180: 45, d365: 60, g30: 14, g60: 14, g90: 21 } as const;
+export const STALE_AFTER_DAYS: Record<CheckinMilestone, number> = { g1m: 14, g3m: 30, g6m: 45, g1y: 60 };
 
 /** Wait this long after an inbound text before parsing, to merge "sí" / "en Tartine" / "$24". */
 export const INBOUND_DEBOUNCE_SECONDS = 25;

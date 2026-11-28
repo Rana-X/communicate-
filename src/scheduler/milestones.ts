@@ -1,5 +1,6 @@
 /**
- * Compute d30/d90/d180/d365 due dates from placements.started_on.
- * TODO: implement. See docs/design.md.
+ * Generate g1m / g3m / g6m / g1y check-ins from people.graduated_on (their `End Date`),
+ * calendar months, clamped. Stale / superseded / staff_done rules. See docs/data-layer.md §4.
+ * TODO: implement (plan Task 8).
  */
 export {};
