@@ -2,10 +2,14 @@
  * Conversation states. See docs/design.md §6.
  * Transitions live in transition.ts as a pure function: (state, event) -> (state, effects).
  */
+import type { TemplateId } from "../i18n/index.js";
+import type { TaskType } from "../sync/taskSink.js";
+
 export const STATES = [
   "IDLE",
   "ASK_CONSENT", // first contact: no check-in until they reply YES / SÍ
   "ASK_EMPLOYED",
+  "ASK_JOB", // open ask (employer unknown) said YES: where, and what job title?
   "ASK_WAGE",
   "ASK_HOW",
   "OFFER",
@@ -43,7 +47,71 @@ export type Event =
   | { type: "STAFF_TAKEOVER" } // a human typed in the thread: bot closes the conversation
   | { type: "STAFF_APPROVED"; introId: number }
   | { type: "STAFF_REJECTED"; introId: number }
-  | { type: "TIMEOUT" };
+  | { type: "BEGIN_CONSENT" } // first contact: send the consent ask
+  | { type: "YES" }
+  | { type: "NO" }
+  | { type: "WAGE"; cents: number } // fast path read a bare hourly number ("22", "$24")
+  | { type: "FREE_TEXT" }
+  | { type: "CRISIS" }
+  | { type: "WRONG_NUMBER" }
+  | { type: "UNPARSED"; reason: "llm_unavailable" | "llm_failed" }
+  | { type: "TIMEOUT"; which: TimeoutKind };
+
+export type TimeoutKind = "nudge1" | "nudge2" | "noResponse" | "midFlowSilence" | "consentNudge" | "consentGiveUp";
+
+/** Why a text is sent. The outbound gate decides per purpose (see compliance/consent.ts). */
+export type SendPurpose =
+  | "consent_ask"
+  | "checkin"
+  | "reply"
+  | "stop_confirm"
+  /** help_info and crisis: must reach people without a texts grant (R14). */
+  | "compliance";
+
+export type CloseReason = "done" | "timeout" | "stop" | "review" | "staff_takeover" | "superseded" | "declined" | "wrong_number";
+
+// TODO(merge W1): replace with `import type { PayBasis } from "../data/normalize.js"` once T15a lands
+// (same members as checkins.pay_basis in schema.sql).
+export type PayBasis = "hour" | "day" | "week" | "month" | "year" | "gig" | "unknown";
+
+/** Per-conversation context the transition function reads. */
+export interface ConvCtx {
+  seq: number;
+  milestone?: CheckinMilestone;
+  /** null = unknown -> open ask (checkin_ask_open). */
+  employerName?: string | null;
+  firstAskAt?: string;
+  nonText?: number;
+}
+
+/** What one reply adds to the check-in row. Money in integer cents. */
+export interface CheckinPatch {
+  employed?: "yes" | "no" | "unclear";
+  sameEmployer?: 0 | 1;
+  employerText?: string | null;
+  jobTitle?: string | null;
+  wageCents?: number;
+  payBasis?: PayBasis;
+  payAmountCents?: number;
+  hoursPerWeek?: number;
+  needsHelp?: boolean;
+  confidence?: number;
+}
+
+/** Side effects the pure transition asks the engine to perform. */
+export type Effect =
+  | { type: "SEND"; template: TemplateId; key: string; purpose: SendPurpose }
+  | { type: "SAVE_ANSWER"; patch: CheckinPatch }
+  | { type: "CHECKIN_STATUS"; status: "sent" | "answered" | "no_response" | "review" }
+  | { type: "TASK"; task: TaskType; priority: "urgent" | "normal" | "low"; note: string }
+  | { type: "CONSENT"; granted: boolean; source: "text_reply" | "no_reply"; wording: string }
+  | { type: "OPT_OUT" }
+  | { type: "OPT_IN" }
+  | { type: "PAUSE" }
+  | { type: "WRONG_NUMBER" }
+  | { type: "NEW_JOB"; employerText: string }
+  | { type: "CREATE_INTRO" }
+  | { type: "CLOSE"; reason: CloseReason };
 
 /**
  * Timeouts in hours.
