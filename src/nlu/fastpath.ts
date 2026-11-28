@@ -47,8 +47,51 @@ const NO = new Set(["no", "nope", "n", "2"]);
  * A unit word needs "/" or a rate word ("an", "per", "la", "por"...) before it: a bare
  * "40 hrs" / "32 h" / "40 horas" is an HOURS count and must never become a wage.
  */
-const WAGE_RE =
-  /^\$?\s*(\d{1,3}(?:[.,]\d{1,2})?)(?:\s*(?:dollars?|dolares|dlls?|bucks))?(?:\s*\/\s*(?:h|hr|hour|hora)|\s+(?:an?|per|each|la|por|cada|x)\s+(?:h|hr|hour|hora)|\s+hourly)?$/;
+const WAGE_SRC = String.raw`\$?\s*(\d{1,3}(?:[.,]\d{1,2})?)(?:\s*(?:dollars?|dolares|dlls?|bucks))?(?:\s*\/\s*(?:h|hr|hour|hora)|\s+(?:an?|per|each|la|por|cada|x)\s+(?:h|hr|hour|hora)|\s+hourly)?`;
+const WAGE_RE = new RegExp(`^${WAGE_SRC}$`);
+
+/**
+ * Wage then hours, the ask_wage prompt's own example: "22, 30 hrs", "22, 30 horas",
+ * "$22/hr and 40 hours a week", "18 por hora, 25 horas por semana". The hours part needs a unit.
+ */
+const WAGE_HOURS_RE = new RegExp(
+  `^${WAGE_SRC}` +
+    String.raw`(?:\s*[,;&]\s*(?:(?:y|and)\s+)?|\s+(?:y|and)\s+|\s+)` +
+    String.raw`(\d{1,3})\s*(?:h|hrs?|hours?|horas?)(?:\s*(?:\/\s*|(?:a|per|por|a la|cada|each)\s+)(?:week|wk|semana))?$`,
+);
+
+/**
+ * Consent affirmatives (ruling I1): the ONLY way consent is granted; the LLM never grants it.
+ * The whole message must be one or more of these phrases ("sí claro, está bien", "ok, dale").
+ * Matched on normalized, punctuation-free tokens; longest phrase first.
+ */
+const AFFIRMATIVE_PHRASES = [
+  ["claro", "que", "si"],
+  ["yes", "please"],
+  ["si", "claro"],
+  ["esta", "bien"],
+  ["yes"],
+  ["yeah"],
+  ["yep"],
+  ["sure"],
+  ["ok"],
+  ["okay"],
+  ["si"],
+  ["claro"],
+  ["dale"],
+];
+
+function isAffirmative(m: string): boolean {
+  const tokens = m.replace(/[^\p{L}\p{N}\s]+/gu, " ").split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  let i = 0;
+  while (i < tokens.length) {
+    const hit = AFFIRMATIVE_PHRASES.find((p) => p.every((w, k) => tokens[i + k] === w));
+    if (!hit) return false;
+    i += hit.length;
+  }
+  return true;
+}
 
 /**
  * NFD, strip diacritics, lowercase, trim, collapse spaces, strip leading/trailing
@@ -70,6 +113,15 @@ function parseWage(n: string): number | null {
   if (!m) return null;
   const cents = Math.round(Number(m[1]!.replace(",", ".")) * 100);
   return cents > 0 ? cents : null;
+}
+
+function parseWageHours(n: string): Event | null {
+  const m = WAGE_HOURS_RE.exec(n);
+  if (!m) return null;
+  const cents = Math.round(Number(m[1]!.replace(",", ".")) * 100);
+  const hoursPerWeek = Number(m[2]);
+  if (cents <= 0 || hoursPerWeek <= 0 || hoursPerWeek > 100) return null;
+  return { type: "WAGE", cents, hoursPerWeek };
 }
 
 export function fastPath(body: string, state: State | null): Event | null {
@@ -95,13 +147,14 @@ export function fastPath(body: string, state: State | null): Event | null {
 
   // 4) State-aware.
   if (state === "ASK_CONSENT" || state === "ASK_EMPLOYED") {
-    if (YES.has(m)) return { type: "YES" };
+    if (YES.has(m) || isAffirmative(m)) return { type: "YES" };
     if (NO.has(m)) return { type: "NO" };
     return null;
   }
   if (state === "ASK_WAGE") {
     const cents = parseWage(n);
-    return cents === null ? null : { type: "WAGE", cents };
+    if (cents !== null) return { type: "WAGE", cents };
+    return parseWageHours(n);
   }
   if (state === "OFFER" || state === "IDLE" || state === null) {
     if (m === "1" || m === "2" || m === "3") return { type: "CHOICE", option: Number(m) as 1 | 2 | 3 };

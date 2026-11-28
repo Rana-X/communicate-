@@ -12,6 +12,8 @@ export type TemplateId =
   | "consent_ask"
   | "consent_nudge"
   | "consent_yes"
+  /** First unclear reply to the consent ask: ask once more for YES/SÍ or NO (ruling I1). */
+  | "consent_retry"
   | "checkin_ask"
   | "checkin_ask_open"
   | "ask_job"

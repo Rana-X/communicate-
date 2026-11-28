@@ -8,6 +8,7 @@ export const en: Record<TemplateId, string> = {
   consent_ask: "Hi {name}, it's {staff} from {org}. Can we text you a few quick job check-ins (about 1, 3, 6 and 12 months)? Staff read replies; funders only see totals. It's optional. Reply YES or NO. Reply STOP anytime. Msg & data rates may apply.",
   consent_nudge: "Hi {name}, {staff} again. OK to send you a few job check-in texts? Reply YES or NO.",
   consent_yes: "Thanks {name}! We'll check in now and then. Reply STOP anytime.",
+  consent_retry: "Sorry {name}, I didn't catch that. Reply YES to get job check-in texts, or NO or STOP to not get them.",
   checkin_ask: "Hi {name}, {staff} here. It's been {months} since you graduated! Are you still working at {employer}? Reply YES or NO.",
   checkin_ask_open: "Hi {name}, {staff} here. It's been {months} since you graduated! Are you working right now? Reply YES or NO.",
   ask_job: "Great! Where are you working, and what's your job title?",

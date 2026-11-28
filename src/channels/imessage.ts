@@ -11,6 +11,7 @@
  */
 import { Spectrum, SpectrumCloudError } from "spectrum-ts";
 import { imessage } from "spectrum-ts/providers/imessage";
+import { normalizeUsPhone } from "../util/phone.js";
 import type { Channel, InboundMessage } from "./channel.js";
 
 /**
@@ -77,13 +78,24 @@ function textsOf(c: InboundContentLike): string[] {
 }
 
 /**
+ * One key per person for the Space cache and for `InboundMessage.from`: E.164 when the handle is a
+ * phone number ("+1 (415) 555-0101", "4155550101" -> "+14155550101"), else the raw handle (email).
+ * The engine sends to E.164, so both sides must agree (integration review I5).
+ */
+export function handleKey(id: string): string {
+  return normalizeUsPhone(id) ?? id.trim();
+}
+
+/**
  * Map one Spectrum [space, message] to our InboundMessage.
  * null = ignore: outbound echo, no sender, or not person-sent content (read receipt, chat event).
+ * `from` is E.164 when the sender id is a phone number, else the raw handle (email).
  */
 export function toInbound(space: { id: string; type: "dm" | "group" }, msg: InboundMessageLike): InboundMessage | null {
   if (msg.direction !== "inbound") return null;
-  const from = msg.sender?.id;
-  if (!from) return null;
+  const senderId = msg.sender?.id;
+  if (!senderId) return null;
+  const from = handleKey(senderId);
   const type = msg.content.type;
   if (!TEXT_TYPES.has(type) && !NON_TEXT_TYPES.has(type)) return null;
   const texts = textsOf(msg.content);
@@ -178,7 +190,8 @@ export class IMessageChannel implements Channel {
   }
 
   async send(to: string, body: string): Promise<{ providerId?: string }> {
-    const cached = this.spaces.get(to);
+    const key = handleKey(to);
+    const cached = this.spaces.get(key);
     if (cached) {
       const sent = await cached.send(body);
       return sent?.id ? { providerId: sent.id } : {};
@@ -186,9 +199,9 @@ export class IMessageChannel implements Channel {
     // Bot-initiated: unverified on Free/Pro (shared-mode space.create is local, so a refusal
     // would surface at send). Refusals become NoSpaceError; transient failures are rethrown.
     try {
-      const space = await this.app.openSpace(to);
+      const space = await this.app.openSpace(key);
       const sent = await space.send(body);
-      this.spaces.set(to, space);
+      this.spaces.set(key, space);
       return sent?.id ? { providerId: sent.id } : {};
     } catch (err) {
       if (isRefusal(err)) throw new NoSpaceError(to, { cause: err });
@@ -198,7 +211,7 @@ export class IMessageChannel implements Channel {
 
   /** Drop the cached Space for `to`, so the next send() takes the bot-initiated path. Used by the smoke test. */
   forget(to: string): void {
-    this.spaces.delete(to);
+    this.spaces.delete(handleKey(to));
   }
 
   inbound(): AsyncIterable<InboundMessage> {
@@ -209,7 +222,7 @@ export class IMessageChannel implements Channel {
         for await (const [space, msg] of app.messages) {
           const m = toInbound({ id: space.id, type: spaceType(space) }, msg);
           if (!m) continue;
-          if (!m.isGroup) spaces.set(m.from, space);
+          if (!m.isGroup) spaces.set(m.from, space); // m.from is already handleKey(sender.id)
           yield m;
         }
       },
