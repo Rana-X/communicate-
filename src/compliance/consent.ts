@@ -9,6 +9,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { closeConversation, getActiveConversation } from "../db/repos/conversations.js";
 import { getPerson, primaryChannel, setPersonStatus } from "../db/repos/people.js";
+import type { PersonStatus } from "../db/types.js";
 import type { SendPurpose } from "../fsm/states.js";
 
 export type ConsentType =
@@ -91,6 +92,8 @@ export function canSend(db: DatabaseSync, personId: number, purpose: SendPurpose
 
   const texts = currentConsent(db, personId, "texts");
   // consent_ask: only while nothing is on file (a decline, or a grant, means never ask again).
+  // A grant also returns `no_consent` here: the brief fixes the Gate codes, so read it as
+  // "the consent ask is not allowed", not "no consent on file".
   if (purpose === "consent_ask") return texts === null ? { ok: true } : { ok: false, reason: "no_consent" };
   // checkin / reply
   return texts === true ? { ok: true } : { ok: false, reason: "no_consent" };
@@ -107,11 +110,14 @@ export function applyStop(db: DatabaseSync, personId: number, at: string, messag
 
 /**
  * START: texts granted. Lifts only a bot opt-out: never do_not_contact (staff's wider flag),
- * a staff pause, erased or unreachable.
+ * a staff pause, erased or unreachable. Under do_not_contact / erased no row is written, so a
+ * later DNC uncheck returns the person to their pre-DNC state, not straight to check-ins.
  */
 export function applyStart(db: DatabaseSync, personId: number, at: string, messageId?: number): void {
+  const status = getPerson(db, personId)?.status;
+  if (status === "do_not_contact" || status === "erased") return;
   recordConsent(db, { personId, type: "texts", granted: true, source: "text_reply", messageId }, at);
-  if (getPerson(db, personId)?.status === "opted_out") setPersonStatus(db, personId, "active", at);
+  if (status === "opted_out") setPersonStatus(db, personId, "active", at);
 }
 
 /**
@@ -131,14 +137,27 @@ export function applyAirtableSignals(
   if (s.doNotContact) {
     // Erasure is terminal; DNC on top of it changes nothing.
     if (person.status !== "do_not_contact" && person.status !== "erased") {
-      recordConsent(db, { personId, type: "texts", granted: false, source: "airtable_dnc" }, at);
+      // The audit row remembers the status DNC replaces (`wording` = "prev:<status>"), so an
+      // uncheck can restore it. `wording` is otherwise the consent-copy version; DNC rows have none.
+      recordConsent(
+        db,
+        {
+          personId,
+          type: "texts",
+          granted: false,
+          source: "airtable_dnc",
+          wording: `${PREV}${person.status}`,
+        },
+        at,
+      );
       setPersonStatus(db, personId, "do_not_contact", at);
+      // A staff flag, not the person's STOP.
       const conv = getActiveConversation(db, personId);
-      if (conv) closeConversation(db, conv.id, "stop", at);
+      if (conv) closeConversation(db, conv.id, "staff_takeover", at);
     }
   } else if (person.status === "do_not_contact") {
-    // Block lifted only; no consent row. Back to "no consent on file".
-    setPersonStatus(db, personId, "active", at);
+    // Block lifted only; no consent row. Restore the pre-DNC status (never resurrect an opt-out).
+    setPersonStatus(db, personId, statusAfterDnc(db, personId), at);
   }
 
   if (s.hsaWaiver && lastFromSource(db, personId, "funder_share", "hsa_waiver") !== true) {
@@ -151,6 +170,34 @@ export function applyAirtableSignals(
   if (s.stayConnected === "no" && lastFromSource(db, personId, "texts", "followup_form") !== false) {
     recordConsent(db, { personId, type: "texts", granted: false, source: "followup_form" }, at);
   }
+}
+
+const PREV = "prev:";
+const RESTORABLE: readonly PersonStatus[] = ["active", "paused", "opted_out", "unreachable"];
+
+/**
+ * Status to restore when Do Not Contact is unchecked: the one the last DNC row replaced
+ * (default `active` for rows without it), or `opted_out` if the person texted STOP while
+ * flagged (applyStart writes no row under DNC, so any later text_reply texts=0 row is a STOP).
+ */
+function statusAfterDnc(db: DatabaseSync, personId: number): PersonStatus {
+  const dnc = db
+    .prepare(
+      `SELECT id, wording FROM consent_events
+       WHERE person_id = ? AND type = 'texts' AND source = 'airtable_dnc'
+       ORDER BY id DESC LIMIT 1`,
+    )
+    .get(personId) as { id: number; wording: string | null } | undefined;
+  const stopSince = db
+    .prepare(
+      `SELECT 1 FROM consent_events
+       WHERE person_id = ? AND type = 'texts' AND source = 'text_reply' AND granted = 0 AND id > ?
+       LIMIT 1`,
+    )
+    .get(personId, dnc?.id ?? 0);
+  if (stopSince) return "opted_out";
+  const prev = dnc?.wording?.startsWith(PREV) ? dnc.wording.slice(PREV.length) : null;
+  return RESTORABLE.find((st) => st === prev) ?? "active";
 }
 
 function lastFromSource(

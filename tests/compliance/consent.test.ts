@@ -8,7 +8,7 @@ import {
   currentConsent,
   recordConsent,
 } from "../../src/compliance/consent.js";
-import { getActiveConversation, openConversation } from "../../src/db/repos/conversations.js";
+import { getActiveConversation, getConversation, openConversation } from "../../src/db/repos/conversations.js";
 import { insertInbound } from "../../src/db/repos/messages.js";
 import {
   addChannel,
@@ -26,7 +26,7 @@ const T2 = "2026-12-03T18:00:00.000Z";
 let db: DatabaseSync;
 let p: number;
 
-const grant = { personId: 0, type: "texts" as const, granted: true, source: "text_reply" };
+let grant: { personId: number; type: "texts"; granted: boolean; source: string };
 const countConsent = () =>
   (db.prepare("SELECT count(*) AS n FROM consent_events").get() as { n: number }).n;
 
@@ -34,7 +34,7 @@ beforeEach(() => {
   db = testDb();
   p = insertPerson(db, { firstName: "Ana" }, T0);
   addChannel(db, p, "+14155550101", T0);
-  grant.personId = p;
+  grant = { personId: p, type: "texts", granted: true, source: "text_reply" };
 });
 
 describe("recordConsent / currentConsent", () => {
@@ -263,6 +263,55 @@ describe("applyAirtableSignals", () => {
     applyAirtableSignals(db, p, s, T1);
     applyAirtableSignals(db, p, s, T2);
     expect(countConsent()).toBe(n);
+  });
+
+  it("paused -> DNC on/off -> still paused", () => {
+    recordConsent(db, grant, T0);
+    setPersonStatus(db, p, "paused", T0);
+    applyAirtableSignals(db, p, { ...none, doNotContact: true }, T1);
+    applyAirtableSignals(db, p, none, T2);
+    expect(getPerson(db, p)!.status).toBe("paused");
+    expect(canSend(db, p, "checkin")).toEqual({ ok: false, reason: "paused" });
+  });
+
+  it("opted_out -> DNC on/off -> opted_out; a later intake-form grant is still blocked", () => {
+    applyStop(db, p, T0);
+    applyAirtableSignals(db, p, { ...none, doNotContact: true }, T1);
+    applyAirtableSignals(db, p, none, T2);
+    expect(getPerson(db, p)!.status).toBe("opted_out");
+    recordConsent(db, { ...grant, source: "intake_form", wording: "intake-2026-11" }, T2);
+    expect(canSend(db, p, "checkin")).toEqual({ ok: false, reason: "opted_out" });
+  });
+
+  it("unreachable -> DNC on/off -> unreachable", () => {
+    setPersonStatus(db, p, "unreachable", T0);
+    applyAirtableSignals(db, p, { ...none, doNotContact: true }, T1);
+    applyAirtableSignals(db, p, none, T2);
+    expect(getPerson(db, p)!.status).toBe("unreachable");
+  });
+
+  it("STOP during DNC, then uncheck -> opted_out", () => {
+    recordConsent(db, grant, T0);
+    applyAirtableSignals(db, p, { ...none, doNotContact: true }, T0);
+    applyStop(db, p, T1);
+    applyAirtableSignals(db, p, none, T2);
+    expect(getPerson(db, p)!.status).toBe("opted_out");
+  });
+
+  it("START during DNC writes no consent row; uncheck keeps the old opt-out", () => {
+    applyStop(db, p, T0);
+    applyAirtableSignals(db, p, { ...none, doNotContact: true }, T1);
+    const n = countConsent();
+    applyStart(db, p, T1);
+    expect(countConsent()).toBe(n);
+    applyAirtableSignals(db, p, none, T2);
+    expect(getPerson(db, p)!.status).toBe("opted_out");
+  });
+
+  it("DNC closes the conversation as a staff action, not a STOP", () => {
+    const c = openConversation(db, { personId: p, kind: "consent", state: "ASK_CONSENT" }, T0);
+    applyAirtableSignals(db, p, { ...none, doNotContact: true }, T1);
+    expect(getConversation(db, c)!.close_reason).toBe("staff_takeover");
   });
 
   it("an unchecked DNC on a person who never had it changes nothing", () => {
