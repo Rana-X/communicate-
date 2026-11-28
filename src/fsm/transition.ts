@@ -26,7 +26,19 @@ export interface TransitionInput {
   ctx: ConvCtx;
   nudgesSent: number;
   now: string;
+  /**
+   * The person's current `texts` consent (compliance/consent.ts `currentConsent`): null = nothing
+   * on file. Read only by inbound / IDLE (C2): with nothing on file, the reply to a text-first
+   * message IS the consent ask. Omitted (undefined) = not known, old behaviour.
+   */
+  textsConsent?: boolean | null;
 }
+
+/**
+ * ConvCtx keys Task 7 adds. Persisted in ctx_json like `card` (the engine keeps extra keys).
+ * `consentRetries`: unclear replies to the consent ask so far (I1: one consent_retry, then review).
+ */
+type Ctx = ConvCtx & { consentRetries?: number };
 
 export interface TransitionResult {
   state: State;
@@ -107,7 +119,7 @@ function purposeFor(template: TemplateId, from: State): SendPurpose {
 }
 
 class Step {
-  readonly ctx: ConvCtx;
+  readonly ctx: Ctx;
   readonly effects: Effect[] = [];
   nudgesSent: number;
 
@@ -322,12 +334,16 @@ function timeoutRow(s: Step, which: TimeoutKind): TransitionResult | null {
     }
     return null;
   }
-  if (state === "ASK_CONSENT" && kind === "consent") {
+  if (state === "ASK_CONSENT" && consentKind(kind)) {
+    const replied = (s.ctx.consentRetries ?? 0) > 0;
     if (which === "consentNudge" && s.nudgesSent < 1) {
       s.nudgesSent = 1;
-      return s.send("consent_nudge").stay();
+      // They already replied and got consent_retry: that was the second ask; no nudge on top.
+      return replied ? s.stay() : s.send("consent_nudge").stay();
     }
     if (which === "consentGiveUp") {
+      // They replied (unclear) and then went quiet: not a "no". Staff follow up; nothing recorded.
+      if (replied) return s.task("review", "normal", "consent reply unclear").emit({ type: "CLOSE", reason: "review" }).to("CLOSED");
       // Silence is never consent: record "no" so nobody asks again. No text.
       return s
         .emit({ type: "CONSENT", granted: false, source: "no_reply", wording: CONSENT_WORDING })
@@ -368,22 +384,37 @@ const INBOUND_MENU_EVENTS: readonly Event["type"][] = ["REPLY", "YES", "NO", "FR
  * CHECKIN_STATUS: there is no check-in row behind an inbound conversation.
  */
 function inboundIdle(s: Step, event: Event): TransitionResult | null {
+  // C2: no texts consent on file -> staff tasks still open, but the only text is the consent ask
+  // (purpose consent_ask) and the conversation waits in ASK_CONSENT. A reply-purpose text would
+  // be blocked by the gate and leave them with no answer.
+  const noConsent = s.input.textsConsent === null;
+  const askConsent = () => {
+    s.ctx.firstAskAt = s.input.now;
+    return s.send("consent_ask").to("ASK_CONSENT");
+  };
   if (event.type === "REPLY" && event.extraction.employed === "no" && event.extraction.confidence >= MIN_CONFIDENCE) {
-    return s.task("lost_job", "urgent", "texted: lost job").send("lost_job_ack").to("OFFER");
+    s.task("lost_job", "urgent", "texted: lost job");
+    return noConsent ? askConsent() : s.send("lost_job_ack").to("OFFER");
   }
-  if (event.type === "CHOICE" || (event.type === "REPLY" && event.extraction.intent === "wants_intro")) return offer(s, event);
+  if (event.type === "CHOICE" || (event.type === "REPLY" && event.extraction.intent === "wants_intro")) {
+    return noConsent ? askConsent() : offer(s, event);
+  }
   if (event.type === "UNPARSED") {
+    if (noConsent) return s.task("review", "normal", "inbound text unclear") && askConsent();
     return s.send("thanks_review").task("review", "normal", "inbound text unclear").emit({ type: "CLOSE", reason: "review" }).to("CLOSED");
   }
-  if (INBOUND_MENU_EVENTS.includes(event.type)) return s.send("offer_menu").to("OFFER");
+  if (INBOUND_MENU_EVENTS.includes(event.type)) return noConsent ? askConsent() : s.send("offer_menu").to("OFFER");
   return null;
 }
 
 /** Person events in ASK_CONSENT that are not a clear YES / NO (W3 review T7-I1). */
 const CONSENT_UNCLEAR_EVENTS: readonly Event["type"][] = ["UNPARSED", "REPLY", "FREE_TEXT", "WAGE", "CHOICE"];
 
+/** Consent asks run in a consent conversation, or in an inbound one when they texted first (C2). */
+const consentKind = (kind: ConversationKind) => kind === "consent" || kind === "inbound";
+
 const askConsent: Row = (s, event) => {
-  if (s.input.kind !== "consent") return null;
+  if (!consentKind(s.input.kind)) return null;
   if (event.type === "YES") {
     return s
       .emit({ type: "CONSENT", granted: true, source: "text_reply", wording: CONSENT_WORDING })
@@ -395,9 +426,15 @@ const askConsent: Row = (s, event) => {
     return s.emit({ type: "OPT_OUT" }).send("stop_confirm").emit({ type: "CLOSE", reason: "declined" }).to("CLOSED");
   }
   // Anything but YES / NO (UNPARSED, any REPLY — "sure, sounds good" at 0.9 included — free text,
-  // a number, a menu digit): never read as consent, never dropped. Staff follow up. Thanks goes
-  // out as consent_ask (R13). stop / help / wrong_number REPLYs were already taken by intentRow.
+  // a number, a menu digit): the LLM never grants consent (ruling I1). Explicit affirmatives come
+  // from the fast path as YES. First unclear reply: one consent_retry (asks SÍ / NO), stay.
+  // Second: thanks + staff review + close. All texts here go out as consent_ask (R13).
+  // stop / help / wrong_number REPLYs were already taken by intentRow.
   if (CONSENT_UNCLEAR_EVENTS.includes(event.type)) {
+    if ((s.ctx.consentRetries ?? 0) === 0) {
+      s.ctx.consentRetries = 1;
+      return s.send("consent_retry").stay();
+    }
     return s.send("thanks_review").task("review", "normal", "consent reply unclear").emit({ type: "CLOSE", reason: "review" }).to("CLOSED");
   }
   return null;
@@ -437,8 +474,10 @@ function employedReply(s: Step, x: ReplyExtraction): TransitionResult {
  * Low confidence, "employed" unclear, or LLM down while asking "still working?": thank them,
  * hand the reply to staff, close. Nothing is saved from it — never a guess (§6).
  */
-function unclearCheckin(s: Step): TransitionResult {
+function unclearCheckin(s: Step, reason: ReviewReason): TransitionResult {
+  // I3: status review always comes with needsReview + a reason, so the staff row shows the flag.
   return s
+    .save(flag({}, reason))
     .send("thanks_review")
     .task("review", "normal", withM("reply unclear", s.ctx))
     .emit({ type: "CHECKIN_STATUS", status: "review" })
@@ -462,13 +501,13 @@ const askEmployed: Row = (s, event) => {
       return notWorking(s, 1);
     case "REPLY": {
       const x = event.extraction;
-      if (x.confidence < MIN_CONFIDENCE) return unclearCheckin(s);
+      if (x.confidence < MIN_CONFIDENCE) return unclearCheckin(s, "low_confidence");
       if (x.employed === "yes") return employedReply(s, x);
       if (x.employed === "no") return notWorking(s, x.confidence);
-      return unclearCheckin(s);
+      return unclearCheckin(s, "unparsed");
     }
     case "UNPARSED":
-      return unclearCheckin(s);
+      return unclearCheckin(s, "unparsed");
     default:
       return null;
   }
@@ -497,8 +536,10 @@ const askJob: Row = (s, event) => {
 const askWage: Row = (s, event) => {
   if (s.input.kind !== "checkin") return null;
   if (event.type === "WAGE") {
-    if (inBandCents(event.cents)) s.save({ wageCents: event.cents, payBasis: "hour" });
-    else s.save(flag({}, "wage_out_of_band")).task("review", "normal", BAND_NOTE);
+    // Hours from the same bubble ("22, 30 hrs") are kept either way (T4 fast path).
+    const hours: CheckinPatch = event.hoursPerWeek !== undefined ? { hoursPerWeek: event.hoursPerWeek } : {};
+    if (inBandCents(event.cents)) s.save({ wageCents: event.cents, payBasis: "hour", ...hours });
+    else s.save(flag({ ...hours }, "wage_out_of_band")).task("review", "normal", BAND_NOTE);
     return s.send("ask_how").to("ASK_HOW");
   }
   // No pay in the reply, or LLM down: flag the row, staff follow up, keep going (like "job unclear").
@@ -585,9 +626,20 @@ function withStaffSignals(input: TransitionInput, event: Event, r: TransitionRes
   return { ...r, effects };
 }
 
+/**
+ * C2: an open inbound conversation always has a clock. If no text ever goes out (the gate blocked
+ * it: paused, declined, DNC), `lastOutAt` stays null; `dueTimeout` then counts mid-flow silence
+ * from `firstAskAt`, so the conversation still closes and never blocks check-ins for good.
+ */
+function withClock(input: TransitionInput, r: TransitionResult): TransitionResult {
+  if (input.kind !== "inbound" || !acceptsReplies(r.state) || r.ctx.firstAskAt) return r;
+  if (r.state === "IDLE" && r.effects.length === 0) return r; // nothing happened: the engine closes it
+  return { ...r, ctx: { ...r.ctx, firstAskAt: input.now } };
+}
+
 export function transition(input: TransitionInput, event: Event): TransitionResult {
   const g = globalRow(new Step(input), event);
-  if (g) return g;
+  if (g) return withClock(input, g);
   let r: TransitionResult | null = null;
   if (event.type === "REPLY" && acceptsReplies(input.state)) r = intentRow(new Step(input), event.extraction);
   if (event.type === "TIMEOUT") r = timeoutRow(new Step(input), event.which) ?? unchanged(input);
@@ -595,5 +647,5 @@ export function transition(input: TransitionInput, event: Event): TransitionResu
     const row = ROWS[input.state];
     r = (row && row(new Step(input), event)) ?? unchanged(input);
   }
-  return withStaffSignals(input, event, r);
+  return withClock(input, withStaffSignals(input, event, r));
 }
