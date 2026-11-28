@@ -6,6 +6,9 @@
  *   1. can the bot send a second, unprompted message into that Space?
  *   2. can the bot open a Space itself (cached Space dropped), or does send() throw NoSpaceError?
  * Expect 3 texts on the phone if both work.
+ * Turn read receipts ON on the phone and open the replies: the script must NOT print anything for
+ * the receipts (toInbound drops "read" events). Run `npx tsx scripts/spectrum-echo.ts` afterwards
+ * and read its reply to double-check: a receipt must not trigger a second echo.
  */
 import "dotenv/config";
 import { IMessageChannel, NoSpaceError } from "../src/channels/imessage.js";

@@ -121,6 +121,62 @@ describe("debounceInbound", () => {
     expect(out.map((m) => m.body)).toEqual(["sí"]);
   });
 
+  it("flushes a non-stop texter after the max hold", async () => {
+    const q = queue();
+    const { out } = collect(debounceInbound(q, QUIET, 60_000));
+    for (let s = 0; s <= 70; s += 10) {
+      q.push(msg(`m${s}`, "+1415", `b${s}`, s));
+      await vi.advanceTimersByTimeAsync(10_000);
+    }
+    // Parts at 0..50s flushed at 60s; 60s and 70s are a new hold.
+    expect(out.map((m) => m.providerId)).toEqual(["m0+m10+m20+m30+m40+m50"]);
+    await vi.advanceTimersByTimeAsync(QUIET);
+    expect(out.map((m) => m.providerId)).toEqual(["m0+m10+m20+m30+m40+m50", "m60+m70"]);
+  });
+
+  it("stops the source when the consumer stops early", async () => {
+    const q = queue();
+    let returned = false;
+    const source: AsyncIterable<InboundMessage> = {
+      [Symbol.asyncIterator]() {
+        const it = q[Symbol.asyncIterator]();
+        return {
+          next: () => it.next(),
+          return: async () => {
+            returned = true;
+            q.end();
+            return { done: true as const, value: undefined };
+          },
+        };
+      },
+    };
+    q.push(msg("a", "+1415", "sí", 0));
+    const first = (async () => {
+      for await (const m of debounceInbound(source, 1_000)) return m.providerId;
+      return undefined;
+    })();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await first).toBe("a");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(returned).toBe(true);
+  });
+
+  it("passes a source error on after flushing held messages", async () => {
+    const boom = new Error("stream died");
+    async function* failing(): AsyncGenerator<InboundMessage> {
+      yield msg("a", "+1415", "sí", 0);
+      throw boom;
+    }
+    const out: InboundMessage[] = [];
+    const run = (async () => {
+      for await (const m of debounceInbound(failing(), QUIET)) out.push(m);
+    })();
+    const settled = run.catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await settled).toBe(boom);
+    expect(out.map((m) => m.providerId)).toEqual(["a"]);
+  });
+
   // Groups are ignored downstream; a DM must not be merged into (and dropped with) a group text.
   it("keeps a sender's group texts apart from their DMs", async () => {
     const q = queue();
