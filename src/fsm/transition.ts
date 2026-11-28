@@ -5,18 +5,19 @@
  * An unknown (state, event) pair returns the state unchanged with no effects; it never throws.
  *
  * Dispatch order:
- *   1. global keywords: STOP (any state but OPTED_OUT), HELP (any state), START (IDLE).
+ *   1. global rows: STOP (any state but OPTED_OUT), HELP (any state), START (IDLE); and in any
+ *      open state CRISIS, WRONG_NUMBER, NON_TEXT, STAFF_TAKEOVER (§6a).
  *      IDLE counts: the runner routes an inbound text with no open conversation through IDLE.
- *   2. REPLY intent rows (stop / wrong_number / help) — Task 7 fills `intentRow`
- *   3. per-state rows (`ROWS[state]`)
- *   4. staff signals: a REPLY asking for help or saying "lost my job" always opens the task,
+ *   2. REPLY intent rows (stop / wrong_number / help), before any answer row (`intentRow`, R21)
+ *   3. TIMEOUT rows (`timeoutRow`); which one is due is decided by timeouts.ts `dueTimeout`
+ *   4. per-state rows (`ROWS[state]`)
+ *   5. staff signals: a REPLY asking for help or saying "lost my job" always opens the task,
  *      in any state, unless the row already did (`withStaffSignals`).
- * Task 7 adds edge cases by extending `intentRow`, `globalRow`, or a state's row function.
  */
 import type { ConversationKind, ReviewReason } from "../db/types.js";
 import { CONSENT_WORDING, type TemplateId } from "../i18n/index.js";
 import { MIN_CONFIDENCE, WAGE_REVIEW_BAND, type ReplyExtraction } from "../nlu/schemas.js";
-import type { CheckinPatch, ConvCtx, Effect, Event, SendPurpose, State } from "./states.js";
+import type { CheckinPatch, ConvCtx, Effect, Event, SendPurpose, State, TimeoutKind } from "./states.js";
 
 export interface TransitionInput {
   kind: ConversationKind;
@@ -68,21 +69,36 @@ export function sameEmployer(reported: string | null, current: string | null | u
 // Builder: accumulates effects on a copy of ctx
 // ---------------------------------------------------------------------------------------------
 
-const PURPOSE: Partial<Record<TemplateId, SendPurpose>> = {
+/** Default purpose per template. Complete on purpose: a new TemplateId must pick one (tsc + test). */
+export const PURPOSE: Readonly<Record<TemplateId, SendPurpose>> = {
   consent_ask: "consent_ask",
   consent_nudge: "consent_ask",
+  consent_yes: "reply",
   checkin_ask: "checkin",
   checkin_ask_open: "checkin",
+  ask_job: "reply",
   nudge1: "checkin",
   nudge2: "checkin",
+  nudge1_open: "checkin",
+  nudge2_open: "checkin",
+  ask_wage: "reply",
+  ask_how: "reply",
+  offer_menu: "reply",
+  lost_job_ack: "reply",
+  offer_pay_soon: "reply",
+  offer_leads_soon: "reply",
+  intro_requested: "reply",
+  thanks_review: "reply",
   stop_confirm: "stop_confirm",
+  start_confirm: "reply",
   help_info: "compliance", // R14
+  non_text: "reply",
   crisis: "compliance", // R14
 };
 
 /** Purpose for a SEND. `from` is the state the event arrived in. */
 function purposeFor(template: TemplateId, from: State): SendPurpose {
-  const p = PURPOSE[template] ?? "reply";
+  const p = PURPOSE[template];
   // R13: during the consent ask nothing but consent_yes / stop_confirm / compliance is a reply.
   if (from === "ASK_CONSENT" && template !== "consent_yes" && p !== "stop_confirm" && p !== "compliance") return "consent_ask";
   return p;
@@ -201,42 +217,125 @@ function lowConfidence(s: Step): Step {
   return s.save(flag({}, "low_confidence")).task("review", "normal", withM("low confidence", s.ctx));
 }
 
-/** Intents Task 7 handles before any `employed` / answer row (R21). */
-const PREEMPT_INTENTS: readonly ReplyExtraction["intent"][] = ["stop", "wrong_number", "help"];
-
 // ---------------------------------------------------------------------------------------------
 // 1. Global keyword rows
 // ---------------------------------------------------------------------------------------------
 
+/** STOP keyword, or intent stop >= MIN_CONFIDENCE: opt out, one confirmation, close (answers kept). */
+function optOut(s: Step): TransitionResult {
+  s.emit({ type: "OPT_OUT" }).send("stop_confirm");
+  return s.input.state === "CLOSED" ? s.stay() : s.emit({ type: "CLOSE", reason: "stop" }).to("CLOSED");
+}
+
+/** HELP keyword or intent help: always answered (carrier rule, R14). A text-first HELP closes. */
+function help(s: Step): TransitionResult {
+  s.send("help_info");
+  return s.input.state === "IDLE" && s.input.kind === "inbound" ? s.emit({ type: "CLOSE", reason: "done" }).to("CLOSED") : s.stay();
+}
+
+/** Not our person: no reply. Channel off + person unreachable (engine), staff task. */
+function wrongNumber(s: Step): TransitionResult {
+  return s
+    .emit({ type: "WRONG_NUMBER" })
+    .task("wrong_number", "normal", "says wrong number")
+    .emit({ type: "CLOSE", reason: "wrong_number" })
+    .to("CLOSED");
+}
+
 const globalRow: Row = (s, event) => {
   const state = s.input.state;
   // STOP is never dropped (design §6 "ANY STATE"): IDLE = a text with no open conversation.
-  if (event.type === "STOP" && state !== "OPTED_OUT") {
-    s.emit({ type: "OPT_OUT" }).send("stop_confirm");
-    return state === "CLOSED" ? s.stay() : s.emit({ type: "CLOSE", reason: "stop" }).to("CLOSED");
-  }
+  if (event.type === "STOP" && state !== "OPTED_OUT") return optOut(s);
   // HELP is always answered (carrier rule, R14), even after STOP.
-  if (event.type === "HELP") {
-    s.send("help_info");
-    return state === "IDLE" && s.input.kind === "inbound" ? s.emit({ type: "CLOSE", reason: "done" }).to("CLOSED") : s.stay();
-  }
+  if (event.type === "HELP") return help(s);
   if (event.type === "START" && state === "IDLE") {
     return s.emit({ type: "OPT_IN" }).send("start_confirm").emit({ type: "CLOSE", reason: "done" }).to("CLOSED");
   }
-  return null;
+  if (!acceptsReplies(state)) return null;
+  switch (event.type) {
+    case "CRISIS": // static template with staff phone + 988; the bot is not watched 24/7 (§6a)
+      return s.send("crisis").task("needs_help", "urgent", "crisis words").emit({ type: "CLOSE", reason: "review" }).to("CLOSED");
+    case "WRONG_NUMBER":
+      return wrongNumber(s);
+    case "NON_TEXT": // photo / voice memo / tapback: ask once, then hand to staff
+      if ((s.ctx.nonText ?? 0) === 0) {
+        s.ctx.nonText = 1;
+        return s.send("non_text").stay();
+      }
+      return s.task("review", "normal", "sent media twice").stay();
+    case "STAFF_TAKEOVER": // a human typed in the thread: close and stay quiet
+      return s.emit({ type: "CLOSE", reason: "staff_takeover" }).to("CLOSED");
+    default:
+      return null;
+  }
 };
 
 // ---------------------------------------------------------------------------------------------
-// 2. REPLY intent rows (Task 7)
+// 2. REPLY intent rows
 // ---------------------------------------------------------------------------------------------
 
 /**
  * REPLY with intent stop / wrong_number / help, in any open state. Checked before every
- * `employed` and answer row. Task 7 implements these; until then they are a no-op (stay put).
+ * `employed` and answer row (R21), so "stop texting me, I'm at Tartine" saves nothing.
  */
 function intentRow(s: Step, x: ReplyExtraction): TransitionResult | null {
-  if (!PREEMPT_INTENTS.includes(x.intent)) return null;
-  return s.stay(); // TODO(Task 7): stop >= MIN_CONFIDENCE -> opt out; lower -> pause + review; wrong_number; help.
+  switch (x.intent) {
+    case "stop": // "no more texts please" (no keyword): sure -> opt out; unsure -> pause + staff look
+      if (x.confidence >= MIN_CONFIDENCE) return optOut(s);
+      return s.emit({ type: "PAUSE" }).task("review", "normal", "may want to stop").emit({ type: "CLOSE", reason: "review" }).to("CLOSED");
+    case "wrong_number":
+      return wrongNumber(s);
+    case "help":
+      return help(s);
+    default:
+      return null;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. TIMEOUT rows (dueTimeout in timeouts.ts decides which one fires)
+// ---------------------------------------------------------------------------------------------
+
+const MID_FLOW_STATES: readonly State[] = ["ASK_JOB", "ASK_WAGE", "ASK_HOW", "OFFER"];
+
+function timeoutRow(s: Step, which: TimeoutKind): TransitionResult | null {
+  const { state, kind } = s.input;
+  if (which === "midFlowSilence") {
+    // Partial answers were saved as they came in; closing keeps them.
+    const midFlow = MID_FLOW_STATES.includes(state) || (state === "IDLE" && kind === "inbound");
+    return midFlow ? s.emit({ type: "CLOSE", reason: "timeout" }).to("CLOSED") : null;
+  }
+  if (state === "ASK_EMPLOYED" && kind === "checkin") {
+    const open = !s.ctx.employerName; // employer unknown: the open nudges, like checkin_ask_open
+    if (which === "nudge1" && s.nudgesSent < 1) {
+      s.nudgesSent = 1;
+      return s.send(open ? "nudge1_open" : "nudge1").stay();
+    }
+    if (which === "nudge2" && s.nudgesSent < 2) {
+      s.nudgesSent = 2;
+      return s.send(open ? "nudge2_open" : "nudge2").stay();
+    }
+    if (which === "noResponse") {
+      s.emit({ type: "CHECKIN_STATUS", status: "no_response" });
+      if (s.ctx.milestone === "g3m") s.task("review", "normal", "no reply to g3m");
+      return s.emit({ type: "CLOSE", reason: "timeout" }).to("CLOSED");
+    }
+    return null;
+  }
+  if (state === "ASK_CONSENT" && kind === "consent") {
+    if (which === "consentNudge" && s.nudgesSent < 1) {
+      s.nudgesSent = 1;
+      return s.send("consent_nudge").stay();
+    }
+    if (which === "consentGiveUp") {
+      // Silence is never consent: record "no" so nobody asks again. No text.
+      return s
+        .emit({ type: "CONSENT", granted: false, source: "no_reply", wording: CONSENT_WORDING })
+        .emit({ type: "CLOSE", reason: "timeout" })
+        .to("CLOSED");
+    }
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -257,8 +356,28 @@ const idle: Row = (s, event) => {
       .emit({ type: "CHECKIN_STATUS", status: "sent" })
       .to("ASK_EMPLOYED");
   }
+  if (kind === "inbound") return inboundIdle(s, event);
   return null;
 };
+
+/** Person-originated events that get the menu when a grad texts first (§6a "Never ignore"). */
+const INBOUND_MENU_EVENTS: readonly Event["type"][] = ["REPLY", "YES", "NO", "FREE_TEXT", "WAGE"];
+
+/**
+ * Grad texts first ("perdí mi trabajo"): act (task) or send the menu. Never a SAVE_ANSWER or
+ * CHECKIN_STATUS: there is no check-in row behind an inbound conversation.
+ */
+function inboundIdle(s: Step, event: Event): TransitionResult | null {
+  if (event.type === "REPLY" && event.extraction.employed === "no" && event.extraction.confidence >= MIN_CONFIDENCE) {
+    return s.task("lost_job", "urgent", "texted: lost job").send("lost_job_ack").to("OFFER");
+  }
+  if (event.type === "CHOICE" || (event.type === "REPLY" && event.extraction.intent === "wants_intro")) return offer(s, event);
+  if (event.type === "UNPARSED") {
+    return s.send("thanks_review").task("review", "normal", "inbound text unclear").emit({ type: "CLOSE", reason: "review" }).to("CLOSED");
+  }
+  if (INBOUND_MENU_EVENTS.includes(event.type)) return s.send("offer_menu").to("OFFER");
+  return null;
+}
 
 const askConsent: Row = (s, event) => {
   if (s.input.kind !== "consent") return null;
@@ -271,6 +390,10 @@ const askConsent: Row = (s, event) => {
   }
   if (event.type === "NO") {
     return s.emit({ type: "OPT_OUT" }).send("stop_confirm").emit({ type: "CLOSE", reason: "declined" }).to("CLOSED");
+  }
+  // Unclear answer to the consent ask: never read as consent. Thanks text goes out as consent_ask (R13).
+  if (event.type === "UNPARSED" || (event.type === "REPLY" && event.extraction.confidence < MIN_CONFIDENCE)) {
+    return s.send("thanks_review").task("review", "normal", "consent reply unclear").emit({ type: "CLOSE", reason: "review" }).to("CLOSED");
   }
   return null;
 };
@@ -305,6 +428,19 @@ function employedReply(s: Step, x: ReplyExtraction): TransitionResult {
   return pay.hasPay ? s.send("ask_how").to("ASK_HOW") : s.send("ask_wage").to("ASK_WAGE");
 }
 
+/**
+ * Low confidence, "employed" unclear, or LLM down while asking "still working?": thank them,
+ * hand the reply to staff, close. Nothing is saved from it — never a guess (§6).
+ */
+function unclearCheckin(s: Step): TransitionResult {
+  return s
+    .send("thanks_review")
+    .task("review", "normal", withM("reply unclear", s.ctx))
+    .emit({ type: "CHECKIN_STATUS", status: "review" })
+    .emit({ type: "CLOSE", reason: "review" })
+    .to("CLOSED");
+}
+
 const askEmployed: Row = (s, event) => {
   if (s.input.kind !== "checkin") return null;
   switch (event.type) {
@@ -321,11 +457,13 @@ const askEmployed: Row = (s, event) => {
       return notWorking(s, 1);
     case "REPLY": {
       const x = event.extraction;
-      if (x.confidence < MIN_CONFIDENCE) return null; // TODO(Task 7): review row
+      if (x.confidence < MIN_CONFIDENCE) return unclearCheckin(s);
       if (x.employed === "yes") return employedReply(s, x);
       if (x.employed === "no") return notWorking(s, x.confidence);
-      return null; // TODO(Task 7): unclear -> review row
+      return unclearCheckin(s);
     }
+    case "UNPARSED":
+      return unclearCheckin(s);
     default:
       return null;
   }
@@ -358,9 +496,12 @@ const askWage: Row = (s, event) => {
     else s.save(flag({}, "wage_out_of_band")).task("review", "normal", BAND_NOTE);
     return s.send("ask_how").to("ASK_HOW");
   }
+  // No pay in the reply, or LLM down: flag the row, staff follow up, keep going (like "job unclear").
+  const wageUnclear = () => s.save(flag({}, "unparsed")).task("review", "normal", "wage unclear").send("ask_how").to("ASK_HOW");
+  if (event.type === "UNPARSED") return wageUnclear();
   if (event.type === "REPLY") {
     const x = event.extraction;
-    if (!mentionsPay(x)) return null; // TODO(Task 7): "REPLY without wage" row
+    if (!mentionsPay(x)) return wageUnclear();
     if (x.confidence < MIN_CONFIDENCE) return lowConfidence(s).send("ask_how").to("ASK_HOW");
     const pay = payFromReply(x);
     if (Object.keys(pay.patch).length > 0) s.save(pay.patch);
@@ -382,10 +523,10 @@ const askHow: Row = (s, event) => {
   return null;
 };
 
-/** Person-originated events that end the OFFER quietly when they are not a menu choice. */
-const OFFER_REPLY_EVENTS: readonly Event["type"][] = ["REPLY", "YES", "NO", "WAGE", "FREE_TEXT", "UNPARSED", "NON_TEXT"];
+/** Person-originated events that end the OFFER quietly when they are not a menu choice. NON_TEXT: global row. */
+const OFFER_REPLY_EVENTS: readonly Event["type"][] = ["REPLY", "YES", "NO", "WAGE", "FREE_TEXT", "UNPARSED"];
 
-const offer: Row = (s, event) => {
+function offer(s: Step, event: Event): TransitionResult | null {
   const close = () => s.emit({ type: "CLOSE", reason: "done" }).to("CLOSED");
   if (event.type === "CHOICE" && event.option === 1) return s.send("offer_pay_soon") && close();
   if (event.type === "CHOICE" && event.option === 2) return s.send("offer_leads_soon") && close();
@@ -396,7 +537,7 @@ const offer: Row = (s, event) => {
   if (event.type === "UNPARSED") s.task("review", "low", "reply after menu unclear");
   if (OFFER_REPLY_EVENTS.includes(event.type)) return close();
   return null;
-};
+}
 
 const ROWS: Partial<Record<State, Row>> = {
   IDLE: idle,
@@ -444,6 +585,7 @@ export function transition(input: TransitionInput, event: Event): TransitionResu
   if (g) return g;
   let r: TransitionResult | null = null;
   if (event.type === "REPLY" && acceptsReplies(input.state)) r = intentRow(new Step(input), event.extraction);
+  if (event.type === "TIMEOUT") r = timeoutRow(new Step(input), event.which) ?? unchanged(input);
   if (!r) {
     const row = ROWS[input.state];
     r = (row && row(new Step(input), event)) ?? unchanged(input);
