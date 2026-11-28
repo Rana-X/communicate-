@@ -1,11 +1,15 @@
 import type { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, expect, it } from "vitest";
 import { getState, setState } from "../../src/db/repos/syncState.js";
+import { createNlu } from "../../src/nlu/index.js";
 import {
+  type AttemptError,
   buildPrompt,
   EXTRACTION_INSTRUCTIONS,
   FREE_ONLY_SETTINGS,
   LLM_CONFIDENCE_CAP,
+  LLM_PRIVACY_NOTICE,
+  LLM_TOTAL_TIME_BUDGET_MS,
   makeLlmExtract,
   openRouterModelCall,
   type ModelCall,
@@ -152,6 +156,75 @@ describe("makeLlmExtract", () => {
     expect(getState(db, "llm_calls:2026-12-02")).toBe("1");
   });
 
+  it("reports sanitized attempt errors: name and status, never the message", async () => {
+    const leak = Object.assign(new Error("echo: sí, sigo en Tartine"), { name: "AI_APICallError", statusCode: 500 });
+    const f = scripted([leak, {}, good]);
+    const seen: AttemptError[] = [];
+    const ex = makeLlmExtract({ call: f.call, models: [A, B], db, clock, dailyBudget: 45, onAttemptError: (i) => seen.push(i) });
+    expect((await ex("x")).ok).toBe(true);
+    expect(seen).toEqual([
+      { model: A, kind: "AI_APICallError", status: 500 },
+      { model: A, kind: "schema" },
+    ]);
+    expect(JSON.stringify(seen)).not.toMatch(/Tartine/);
+  });
+
+  it("stops at once on 401/403 (bad key), without trying other models", async () => {
+    for (const statusCode of [401, 403]) {
+      const f = scripted([Object.assign(new Error("unauthorized"), { statusCode }), good]);
+      const r = await makeLlmExtract({ call: f.call, models: [A, B], db, clock, dailyBudget: 45 })("x");
+      expect(r).toEqual({ ok: false, reason: "failed" });
+      expect(f.calls).toEqual([A]);
+    }
+  });
+
+  it("skips to the next model on 429 instead of retrying", async () => {
+    const f = scripted([Object.assign(new Error("rate limited"), { statusCode: 429 }), good]);
+    const r = await makeLlmExtract({ call: f.call, models: [A, B], db, clock, dailyBudget: 45 })("x");
+    expect(r.ok).toBe(true);
+    expect(f.calls).toEqual([A, B]);
+  });
+
+  it("fails closed on a corrupt counter", async () => {
+    setState(db, "llm_calls:2026-12-01", "garbage");
+    const f = scripted([good]);
+    const r = await makeLlmExtract({ call: f.call, models: [A], db, clock, dailyBudget: 45 })("x");
+    expect(r).toEqual({ ok: false, reason: "budget" });
+    expect(f.calls).toEqual([]);
+  });
+
+  it("starts no new attempt after the per-message time budget", async () => {
+    const calls: string[] = [];
+    const slow: ModelCall = async (m) => {
+      calls.push(m);
+      clock.advanceHours(20 / 3600); // each attempt takes 20 s
+      throw new Error("timeout");
+    };
+    const r = await makeLlmExtract({ call: slow, models: [A, B], db, clock, dailyBudget: 45 })("x");
+    expect(LLM_TOTAL_TIME_BUDGET_MS).toBe(25_000);
+    expect(r).toEqual({ ok: false, reason: "failed" });
+    expect(calls).toEqual([A, A]); // t=0 and t=20s start; t=40s does not
+  });
+
+  it("the model only ever sees redacted text, end to end through createNlu", async () => {
+    const f = scripted([good]);
+    const nlu = createNlu({ extract: makeLlmExtract({ call: f.call, models: [A], db, clock, dailyBudget: 45 }) });
+    await nlu.parse("sigo en Tartine $24, llámame al 415 555 0123 o ana@example.com", "ASK_EMPLOYED", {
+      lang: "es",
+      question: "ask_wage",
+    });
+    expect(f.texts).toHaveLength(1);
+    expect(f.texts[0]).not.toMatch(/555|ana@example/);
+    expect(f.texts[0]).toContain("[phone]");
+    expect(f.texts[0]).toContain("$24");
+  });
+
+  it("redacts again even if a caller passes raw text", async () => {
+    const f = scripted([good]);
+    await makeLlmExtract({ call: f.call, models: [A], db, clock, dailyBudget: 45 })("call 415-555-0123");
+    expect(f.texts).toEqual(["Reply: call [phone]"]);
+  });
+
   it("refuses any model id that is not ':free' at construction", () => {
     const f = scripted([good]);
     const mk = (models: string[]) => () => makeLlmExtract({ call: f.call, models, db, clock, dailyBudget: 45 });
@@ -216,7 +289,7 @@ describe("openRouterModelCall (fake fetch, never the network)", () => {
 
   it("sends the free-only routing in the request and returns the parsed object", async () => {
     const captured: Captured[] = [];
-    const call = openRouterModelCall("test-key-not-real", { fetch: fakeFetch(JSON.stringify(good), captured) });
+    const call = openRouterModelCall("test-key-not-real", { log: () => {}, fetch:fakeFetch(JSON.stringify(good), captured) });
     const out = await call(A, "Language: es\nReply: sí");
     expect(out).toMatchObject({ employed: "yes", wage_per_hour: 24 });
     expect(captured).toHaveLength(1);
@@ -230,13 +303,20 @@ describe("openRouterModelCall (fake fetch, never the network)", () => {
 
   it("throws when the model returns no valid object", async () => {
     const captured: Captured[] = [];
-    const call = openRouterModelCall("test-key-not-real", { fetch: fakeFetch("not json at all", captured) });
+    const call = openRouterModelCall("test-key-not-real", { log: () => {}, fetch:fakeFetch("not json at all", captured) });
     await expect(call(A, "x")).rejects.toThrow();
+  });
+
+  it("logs the free-route privacy notice once at construction", () => {
+    const lines: string[] = [];
+    openRouterModelCall("test-key-not-real", { log: (l) => lines.push(l), fetch: fakeFetch("{}", []) });
+    expect(lines).toEqual([`[llm] ${LLM_PRIVACY_NOTICE}`]);
+    expect(LLM_PRIVACY_NOTICE).toMatch(/fake data only until Farming Hope approves/);
   });
 
   it("refuses a paid model id before any request", async () => {
     const captured: Captured[] = [];
-    const call = openRouterModelCall("test-key-not-real", { fetch: fakeFetch(JSON.stringify(good), captured) });
+    const call = openRouterModelCall("test-key-not-real", { log: () => {}, fetch:fakeFetch(JSON.stringify(good), captured) });
     await expect(call("openai/gpt-5", "x")).rejects.toThrow(/free/);
     expect(captured).toEqual([]);
   });
